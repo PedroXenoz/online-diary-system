@@ -10,6 +10,9 @@
  */
 declare(strict_types=1);
 
+// Connect to the Online Diary database.
+$pdo = require __DIR__ . '/../app/includes/database.php';
+
 // Small helper: always escape text before printing it into HTML.
 if (!function_exists('e')) {
     function e(string $value): string
@@ -32,30 +35,62 @@ $written_days_ago = [6, 4, 3, 2, 1];
 
 $prompt = 'What is one small thing that made today feel lighter?';
 
-$categories = [
-    'personal'  => ['Personal',  14],
-    'gratitude' => ['Gratitude', 11],
-    'travel'    => ['Travel',     7],
-    'ideas'     => ['Ideas',      6],
-    'school'    => ['School',     4],
-];
+// Load diary categories from the database.
+$categoryQuery = $pdo->query(
+    "SELECT category_id, category_name
+     FROM categories
+     ORDER BY category_id ASC"
+);
+
+$categories = $categoryQuery->fetchAll();
+// Create a lookup using category IDs.
+$categoriesById = [];
+
+foreach ($categories as $category) {
+    $categoriesById[(string) $category['category_id']] = $category['category_name'];
+}
 
 $recent_entries = [
-    ['id' => 1, 'title' => 'A quiet walk after class',  'category' => 'personal',
-     'date' => '2026-11-16', 'words' => 312,
-     'excerpt' => 'The campus was almost empty by five. I took the long way home and noticed how the light settles on the old library wall.'],
-    ['id' => 2, 'title' => 'Three things I am thankful for', 'category' => 'gratitude',
-     'date' => '2026-11-15', 'words' => 148,
-     'excerpt' => 'Warm rice for dinner, a message from an old friend, and finishing my reading before midnight for once.'],
-    ['id' => 3, 'title' => 'Project idea: a reading tracker', 'category' => 'ideas',
-     'date' => '2026-11-14', 'words' => 421,
-     'excerpt' => 'What if every book got a tiny page of its own, with quotes, a mood, and one sentence about why it mattered?'],
-    ['id' => 4, 'title' => 'Notes from the weekend trip', 'category' => 'travel',
-     'date' => '2026-11-12', 'words' => 560,
-     'excerpt' => 'The ferry was late but nobody minded. We ate grilled fish by the pier and watched the boats come in.'],
-    ['id' => 5, 'title' => 'Study plan for the finals', 'category' => 'school',
-     'date' => '2026-11-10', 'words' => 203,
-     'excerpt' => 'Two subjects a day, short breaks, and no studying after nine. Writing it down makes it feel possible.'],
+    [
+        'id' => 1,
+        'title' => 'A quiet walk after class',
+        'category' => '1',
+        'date' => '2026-11-16',
+        'words' => 312,
+        'excerpt' => 'The campus was almost empty by five. I took the long way home and noticed how the light settles on the old library wall.'
+    ],
+    [
+        'id' => 2,
+        'title' => 'A family dinner',
+        'category' => '3',
+        'date' => '2026-11-15',
+        'words' => 148,
+        'excerpt' => 'We shared dinner together and talked about how our week went.'
+    ],
+    [
+        'id' => 3,
+        'title' => 'My goals for the week',
+        'category' => '4',
+        'date' => '2026-11-14',
+        'words' => 421,
+        'excerpt' => 'I wrote down a few things I want to accomplish this week.'
+    ],
+    [
+        'id' => 4,
+        'title' => 'A simple day',
+        'category' => '5',
+        'date' => '2026-11-12',
+        'words' => 560,
+        'excerpt' => 'Sometimes an ordinary day is worth remembering.'
+    ],
+    [
+        'id' => 5,
+        'title' => 'Study plan for the finals',
+        'category' => '2',
+        'date' => '2026-11-10',
+        'words' => 203,
+        'excerpt' => 'Two subjects a day, short breaks, and no studying after nine.'
+    ],
 ];
 /* =================== END SAMPLE DATA (not real) =================== */
 
@@ -133,14 +168,20 @@ $active_page = 'dashboard';
 
                         <div class="chips" role="group" aria-label="Filter recent entries by category">
                             <button type="button" class="chip is-active" data-filter="all">All</button>
-                            <?php foreach ($categories as $key => [$label]): ?>
-                                <button type="button" class="chip" data-filter="<?= e($key) ?>"><?= e($label) ?></button>
+                            <?php foreach ($categories as $category): ?>
+                                <button
+                                    type="button"
+                                    class="chip"
+                                    data-filter="<?= e((string) $category['category_id']) ?>"
+                                >
+                                    <?= e($category['category_name']) ?>
+                                </button>
                             <?php endforeach; ?>
                         </div>
 
                         <ul class="entries" id="entryList">
                             <?php foreach ($recent_entries as $entry): ?>
-                                <?php $cat = $categories[$entry['category']][0]; ?>
+                                <?php $cat = $categoriesById[$entry['category']] ?? 'Uncategorized'; ?>
                                 <li class="entry" data-category="<?= e($entry['category']) ?>">
                                     <a class="entry-link" href="entry-form.php?id=<?= (int) $entry['id'] ?>">
                                         <div class="entry-meta">
@@ -188,15 +229,18 @@ $active_page = 'dashboard';
                     <section class="card" aria-labelledby="cat-title">
                         <h2 id="cat-title">Categories</h2>
                         <ul class="cat-list">
-                            <?php foreach ($categories as $key => [$label, $count]): ?>
-                                <li>
-                                    <a href="history.php?category=<?= e($key) ?>">
-                                        <span class="dot dot-<?= e($key) ?>" aria-hidden="true"></span>
-                                        <?= e($label) ?>
-                                        <span class="count"><?= (int) $count ?></span>
-                                    </a>
-                                </li>
-                            <?php endforeach; ?>
+                            <?php foreach ($categories as $category): ?>
+                            <li>
+                                <a href="history.php?category=<?= (int) $category['category_id'] ?>">
+                                    <span
+                                        class="dot dot-<?= (int) $category['category_id'] ?>"
+                                        aria-hidden="true"
+                                    ></span>
+                                    <?= e($category['category_name']) ?>
+                                    <span class="count">0</span>
+                                </a>
+                            </li>
+                        <?php endforeach; ?>
                         </ul>
                     </section>
                 </div>

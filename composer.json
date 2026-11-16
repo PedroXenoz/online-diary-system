@@ -1,0 +1,7 @@
+{
+    "name": "pedroxenoz/online-diary-system",
+    "description": "A simple and secure online diary system",
+    "require": {
+        "phpmailer/phpmailer": "^7.2"
+    }
+}

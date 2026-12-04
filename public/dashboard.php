@@ -1,39 +1,50 @@
 <?php
 /**
  * public/dashboard.php
- * FRONTEND PREVIEW ONLY.
- *
- * - No login check, no database queries. Everything in the "SAMPLE DATA"
- *   block is fake and must be replaced by real PDO queries later.
- * - TODO (backend): require the session/auth check from app/auth/ at the top
- *   so only logged-in users can see this page.
+ * The logged-in user's home page: greeting, recent entries and diary stats.
+ * Every query is limited to the logged-in user's own id_number.
  */
 declare(strict_types=1);
+
+require_once __DIR__ . '/../app/includes/security.php';
+require_once __DIR__ . '/../app/includes/functions.php';
+
+startSecureSession();
+
+requireLogin();
 
 // Connect to the Online Diary database.
 $pdo = require __DIR__ . '/../app/includes/database.php';
 
-// Small helper: always escape text before printing it into HTML.
-if (!function_exists('e')) {
-    function e(string $value): string
-    {
-        return htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
-    }
+$userId = (string) currentUserId();
+
+// Name for the greeting. A missing or disabled account is signed out.
+$stmt = $pdo->prepare(
+    "SELECT first_name
+     FROM users
+     WHERE id_number = :id_number AND account_status = 'active'
+     LIMIT 1"
+);
+$stmt->execute(['id_number' => $userId]);
+$account = $stmt->fetch();
+
+if (!$account) {
+    redirect('logout.php');
 }
 
-/* ===================== SAMPLE DATA (not real) ===================== */
-$user_name = 'Sample User';
+$user_name = (string) $account['first_name'];
 
-$stats = [
-    'entries' => 42,
-    'streak'  => 4,
-    'words'   => 18460,
+// A gentle writing prompt that changes every day.
+$prompts = [
+    'What is one small thing that made today feel lighter?',
+    'Who did you talk to today, and what stayed with you?',
+    'What are you looking forward to this week?',
+    'Describe a moment today that you would like to remember.',
+    'What is something you learned recently?',
+    'What are you grateful for right now?',
+    'What would make tomorrow a good day?',
 ];
-
-// Days-ago offsets that have an entry (0 = today). Today is empty on purpose.
-$written_days_ago = [6, 4, 3, 2, 1];
-
-$prompt = 'What is one small thing that made today feel lighter?';
+$prompt = $prompts[(int) date('z') % count($prompts)];
 
 // Load diary categories from the database.
 $categoryQuery = $pdo->query(
@@ -50,49 +61,98 @@ foreach ($categories as $category) {
     $categoriesById[(string) $category['category_id']] = $category['category_name'];
 }
 
-$recent_entries = [
-    [
-        'id' => 1,
-        'title' => 'A quiet walk after class',
-        'category' => '1',
-        'date' => '2026-11-16',
-        'words' => 312,
-        'excerpt' => 'The campus was almost empty by five. I took the long way home and noticed how the light settles on the old library wall.'
-    ],
-    [
-        'id' => 2,
-        'title' => 'A family dinner',
-        'category' => '3',
-        'date' => '2026-11-15',
-        'words' => 148,
-        'excerpt' => 'We shared dinner together and talked about how our week went.'
-    ],
-    [
-        'id' => 3,
-        'title' => 'My goals for the week',
-        'category' => '4',
-        'date' => '2026-11-14',
-        'words' => 421,
-        'excerpt' => 'I wrote down a few things I want to accomplish this week.'
-    ],
-    [
-        'id' => 4,
-        'title' => 'A simple day',
-        'category' => '5',
-        'date' => '2026-11-12',
-        'words' => 560,
-        'excerpt' => 'Sometimes an ordinary day is worth remembering.'
-    ],
-    [
-        'id' => 5,
-        'title' => 'Study plan for the finals',
-        'category' => '2',
-        'date' => '2026-11-10',
-        'words' => 203,
-        'excerpt' => 'Two subjects a day, short breaks, and no studying after nine.'
-    ],
+// ---- Entries per category -------------------------------------------------
+$stmt = $pdo->prepare(
+    "SELECT category_id, COUNT(*) AS total
+     FROM diary_entries
+     WHERE id_number = :id_number
+     GROUP BY category_id"
+);
+$stmt->execute(['id_number' => $userId]);
+
+$categoryCounts = [];
+
+foreach ($stmt->fetchAll() as $row) {
+    $categoryCounts[(int) $row['category_id']] = (int) $row['total'];
+}
+
+// ---- Total entries and words ----------------------------------------------
+$stmt = $pdo->prepare("SELECT content FROM diary_entries WHERE id_number = :id_number");
+$stmt->execute(['id_number' => $userId]);
+
+$entryTotal = 0;
+$wordTotal  = 0;
+
+while (($row = $stmt->fetch()) !== false) {
+    $entryTotal++;
+    $wordTotal += (int) preg_match_all('/\S+/u', (string) $row['content']);
+}
+
+// ---- Days that have at least one entry (for the week strip and streak) ----
+$stmt = $pdo->prepare(
+    "SELECT DISTINCT DATE(created_at)
+     FROM diary_entries
+     WHERE id_number = :id_number
+       AND created_at >= (CURDATE() - INTERVAL 400 DAY)"
+);
+$stmt->execute(['id_number' => $userId]);
+
+$writtenDates = array_flip($stmt->fetchAll(PDO::FETCH_COLUMN));
+
+// Streak: consecutive days with an entry, ending today (or yesterday if
+// today has not been written yet).
+$cursor       = new DateTimeImmutable('today');
+$wroteToday   = isset($writtenDates[$cursor->format('Y-m-d')]);
+
+if (!$wroteToday) {
+    $cursor = $cursor->modify('-1 day');
+}
+
+$streak = 0;
+
+while (isset($writtenDates[$cursor->format('Y-m-d')])) {
+    $streak++;
+    $cursor = $cursor->modify('-1 day');
+}
+
+$stats = [
+    'entries' => $entryTotal,
+    'streak'  => $streak,
+    'words'   => $wordTotal,
 ];
-/* =================== END SAMPLE DATA (not real) =================== */
+
+if ($wroteToday) {
+    $streakNote = "{$streak}-day writing streak. Nice work today.";
+} elseif ($streak > 0) {
+    $streakNote = "{$streak}-day writing streak. Today is still open.";
+} else {
+    $streakNote = "Write today's entry to start a streak.";
+}
+
+// ---- Five most recent entries ---------------------------------------------
+$stmt = $pdo->prepare(
+    "SELECT entry_id, title, content, category_id, created_at
+     FROM diary_entries
+     WHERE id_number = :id_number
+     ORDER BY created_at DESC, entry_id DESC
+     LIMIT 5"
+);
+$stmt->execute(['id_number' => $userId]);
+
+$recent_entries = [];
+
+foreach ($stmt->fetchAll() as $row) {
+    $text = trim((string) preg_replace('/\s+/u', ' ', (string) $row['content']));
+
+    $recent_entries[] = [
+        'id'       => (int) $row['entry_id'],
+        'title'    => (string) $row['title'],
+        'category' => (string) $row['category_id'],
+        'date'     => date('Y-m-d', strtotime((string) $row['created_at'])),
+        'words'    => (int) preg_match_all('/\S+/u', $text),
+        'excerpt'  => mb_strimwidth($text, 0, 160, '…'),
+    ];
+}
 
 // Greeting based on server time.
 $hour     = (int) date('G');
@@ -105,7 +165,7 @@ for ($i = 6; $i >= 0; $i--) {
     $week[] = [
         'label'   => date('D', $ts),
         'day'     => date('j', $ts),
-        'written' => in_array($i, $written_days_ago, true),
+        'written' => isset($writtenDates[date('Y-m-d', $ts)]),
         'today'   => $i === 0,
     ];
 }
@@ -113,15 +173,13 @@ for ($i = 6; $i >= 0; $i--) {
 $page_title  = 'Dashboard';
 $active_page = 'dashboard';
 ?>
+?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title><?= e($page_title) ?> · Online Diary</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap" rel="stylesheet">
+    <title><?= e($page_title) ?> | Online Diary</title>
     <link rel="stylesheet" href="assets/css/style.css">
 </head>
 <body>
@@ -139,8 +197,6 @@ $active_page = 'dashboard';
         </header>
 
         <div class="content">
-            <p class="sample-note" role="note">Preview mode: all entries and numbers on this page are sample data.</p>
-
             <header class="page-head">
                 <div>
                     <h1><?= e($greeting) ?>, <?= e($user_name) ?></h1>
@@ -155,8 +211,8 @@ $active_page = 'dashboard';
                         <h2 id="write-title" class="visually-hidden">Write today's entry</h2>
                         <p class="prompt"><?= e($prompt) ?></p>
                         <div class="write-actions">
-                            <a class="btn btn-primary" href="entry-form.php">Start today's entry</a>
-                            <a class="btn btn-ghost" href="entry-form.php">Write freely</a>
+                            <a class="btn btn-primary" href="new_entry.php">Start today's entry</a>
+                            <a class="btn btn-ghost" href="new_entry.php">Write freely</a>
                         </div>
                     </section>
 
@@ -179,11 +235,18 @@ $active_page = 'dashboard';
                             <?php endforeach; ?>
                         </div>
 
+                        <?php if (empty($recent_entries)): ?>
+                            <p class="empty">
+                                You haven't written any entries yet.
+                                <a class="text-link" href="new_entry.php">Write your first one</a>.
+                            </p>
+                        <?php endif; ?>
+
                         <ul class="entries" id="entryList">
                             <?php foreach ($recent_entries as $entry): ?>
                                 <?php $cat = $categoriesById[$entry['category']] ?? 'Uncategorized'; ?>
                                 <li class="entry" data-category="<?= e($entry['category']) ?>">
-                                    <a class="entry-link" href="entry-form.php?id=<?= (int) $entry['id'] ?>">
+                                    <a class="entry-link" href="view_entry.php?id=<?= (int) $entry['id'] ?>">
                                         <div class="entry-meta">
                                             <time datetime="<?= e($entry['date']) ?>">
                                                 <?= e(date('M j', strtotime($entry['date']))) ?>
@@ -215,7 +278,7 @@ $active_page = 'dashboard';
                                 </li>
                             <?php endforeach; ?>
                         </ol>
-                        <p class="muted small"><?= (int) $stats['streak'] ?>-day writing streak. Today is still open.</p>
+                        <p class="muted small"><?= e($streakNote) ?></p>
                     </section>
 
                     <section class="card" aria-labelledby="stats-title">
@@ -237,7 +300,7 @@ $active_page = 'dashboard';
                                         aria-hidden="true"
                                     ></span>
                                     <?= e($category['category_name']) ?>
-                                    <span class="count">0</span>
+                                    <span class="count"><?= (int) ($categoryCounts[(int) $category['category_id']] ?? 0) ?></span>
                                 </a>
                             </li>
                         <?php endforeach; ?>
@@ -248,6 +311,7 @@ $active_page = 'dashboard';
         </div>
     </main>
 </div>
+<script src="assets/js/app.js"></script>
 <script src="assets/js/dashboard.js"></script>
 </body>
 </html>

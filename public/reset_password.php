@@ -4,17 +4,13 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../app/includes/security.php';
 require_once __DIR__ . '/../app/includes/functions.php';
-
-startSecureSession();
-
-$csrfToken = generateCsrfToken();
-// ---------------------------------------------------------------------
-// Choose a new password (runs only when the form is submitted).
-// Only reachable after the e-mailed code was confirmed on verify_otp.php.
-// ---------------------------------------------------------------------
 require_once __DIR__ . '/../app/includes/auth.php';
 
-$pdo = require __DIR__ . '/../app/includes/database.php';
+startSecureSession();
+sendNoCacheHeaders();
+
+$csrfToken = generateCsrfToken();
+$pdo       = require __DIR__ . '/../app/includes/database.php';
 
 $reset = $_SESSION['password_reset'] ?? null;
 
@@ -24,7 +20,7 @@ if (
     || (int) ($reset['expires'] ?? 0) < time()
 ) {
     unset($_SESSION['password_reset']);
-    flash('info', 'Please verify your e-mail address first.');
+    flash('info', 'Please complete password recovery verification first.');
     redirect('forgot_password.php');
 }
 
@@ -33,6 +29,7 @@ $success = '';
 $info    = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf_token'))) {
+    logSecurityEvent($pdo, (string) $reset['id_number'], 'CSRF_REJECTED', 'Reset password CSRF mismatch');
     $errors[] = 'Your session expired. Please try again.';
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $password        = postString('password', false);
@@ -40,7 +37,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf
 
     try {
         $stmt = $pdo->prepare(
-            "SELECT username
+            "SELECT id_number, username, email
              FROM users
              WHERE id_number = :id_number AND account_status = 'active'
              LIMIT 1"
@@ -56,7 +53,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf
         $errors = passwordErrors($password, $confirmPassword, (string) $account['username']);
 
         if (!$errors && passwordWasUsedBefore($pdo, $reset['id_number'], $password)) {
-            $errors[] = 'Please choose a password you have not used recently.';
+            $errors[] = 'You cannot reuse a recent password.';
         }
 
         if (!$errors) {
@@ -74,11 +71,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf
 
             $pdo->commit();
 
-            logSecurityEvent($pdo, $reset['id_number'], 'password_reset_completed');
+            resetAccountLoginFailures($pdo, (string) $account['username']);
+            logSecurityEvent($pdo, $reset['id_number'], 'PASSWORD_CHANGED', 'Password reset completed', (string) $account['username']);
+            sendSecurityAlertEmail($pdo, $account, 'password_changed');
 
             unset($_SESSION['password_reset']);
             session_regenerate_id(true);
-            flash('success', 'Your password has been changed. You can now log in.');
+            flash('success', 'Successfully Change Password. You can now log in.');
             redirect('login.php');
         }
     } catch (PDOException $exception) {
@@ -102,37 +101,47 @@ require __DIR__ . '/../app/includes/partials/auth_start.php';
 
         <?php require __DIR__ . '/../app/includes/partials/alerts.php'; ?>
 
-        <form class="form" action="reset_password.php" method="POST">
-            <input
-                type="hidden"
-                name="csrf_token"
-                value="<?= e($csrfToken) ?>"
-            >
+        <form class="form" action="reset_password.php" method="POST" data-password-meter-form>
+            <input type="hidden" name="csrf_token" value="<?= e($csrfToken) ?>">
 
             <div class="field">
-                <label for="password">New Password</label>
+                <label for="password">Enter Password</label>
                 <input
                     type="password"
                     id="password"
                     name="password"
                     autocomplete="new-password"
-                    minlength="8"
-                    maxlength="64"
+                    minlength="<?= (int) PASSWORD_MIN_LENGTH ?>"
+                    maxlength="<?= (int) PASSWORD_MAX_LENGTH ?>"
                     required
                 >
             </div>
 
             <div class="field">
-                <label for="confirm_password">Confirm New Password</label>
+                <label for="confirm_password">Re-enter Password</label>
                 <input
                     type="password"
                     id="confirm_password"
                     name="confirm_password"
                     autocomplete="new-password"
-                    minlength="8"
-                    maxlength="64"
+                    minlength="<?= (int) PASSWORD_MIN_LENGTH ?>"
+                    maxlength="<?= (int) PASSWORD_MAX_LENGTH ?>"
                     required
                 >
+            </div>
+
+            <div class="password-meter-wrap" aria-live="polite">
+                <div class="password-meter-head">
+                    <span>Password strength</span>
+                    <strong id="password-strength-label">Not checked</strong>
+                </div>
+                <div class="password-meter"><span id="password-strength-fill"></span></div>
+                <ul class="password-checklist" id="password-checklist">
+                    <li data-rule="length">At least <?= (int) PASSWORD_MIN_LENGTH ?> characters</li>
+                    <li data-rule="letter">At least one letter</li>
+                    <li data-rule="number">At least one number</li>
+                    <li data-rule="match">Passwords match</li>
+                </ul>
             </div>
 
             <button class="btn btn-primary btn-block" type="submit">Reset Password</button>

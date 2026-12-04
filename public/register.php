@@ -52,10 +52,15 @@ $info             = pullFlash('info');
 $allowedLanguages = ['English', 'Filipino', 'Cebuano'];
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf_token'))) {
+    logSecurityEvent($pdo, null, 'CSRF_REJECTED', 'Registration form CSRF mismatch', postString('username'));
     $errors[] = 'Your session expired. Please try again.';
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && postString('website') !== '') {
+    // Honeypot triggered by automated bot: refuse silently.
+    redirect('register.php');
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if (!verifyCaptchaAnswer(postString('captcha'))) {
+        logSecurityEvent($pdo, null, 'CAPTCHA_FAILED', 'Registration form CAPTCHA failed', postString('username'));
         $errors[] = 'The CAPTCHA characters did not match. Please try again.';
     }
 
@@ -116,6 +121,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf
         || $birthdate < new DateTimeImmutable('1900-01-01')
     ) {
         $errors[] = 'Please enter a valid birthdate.';
+    } elseif ($birthdate->diff(new DateTimeImmutable('today'))->y < MIN_REGISTRATION_AGE) {
+        $errors[] = 'You must be at least 18 years old to register.';
     }
 
     if ($old['email'] === '' || mb_strlen($old['email']) > 255 || !filter_var($old['email'], FILTER_VALIDATE_EMAIL)) {
@@ -287,7 +294,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf
                     'questions' => $questionRows,
                 ];
 
-                $_SESSION['otp_flow'] = ['purpose' => 'registration', 'email' => $old['email']];
+                $_SESSION['otp_flow'] = [
+                    'purpose'  => 'registration',
+                    'email'    => $old['email'],
+                    'username' => $old['username'],
+                ];
+
+                logSecurityEvent($pdo, $old['id_number'], 'OTP_SENT', 'Registration OTP emailed', $old['username']);
 
                 flash('info', 'We sent a ' . OTP_LENGTH . '-digit code to ' . maskEmail($old['email'])
                     . '. It expires in ' . OTP_LIFETIME_MINUTES . ' minutes.');
@@ -358,6 +371,10 @@ require __DIR__ . '/../app/includes/partials/auth_start.php';
 
         <form class="form registration-wizard" id="registration-wizard" method="POST" action="register.php" novalidate>
             <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+            <div class="hp-field" aria-hidden="true">
+                <label for="website">Website</label>
+                <input type="text" id="website" name="website" value="" tabindex="-1" autocomplete="off">
+            </div>
 
             <section class="wizard-panel is-active" data-step="0" aria-labelledby="step-title-0">
                 <div class="panel-kicker">STEP 01 <span>·</span> THE BASICS</div>
@@ -369,7 +386,8 @@ require __DIR__ . '/../app/includes/partials/auth_start.php';
                     <div class="field"><label for="middle_name">Middle Name <span class="optional">OPTIONAL</span></label><input type="text" id="middle_name" name="middle_name" value="<?= $v('middle_name') ?>" placeholder="Enter your middle name" maxlength="50" autocomplete="additional-name"></div>
                     <div class="field"><label for="family_name">Family Name</label><input type="text" id="family_name" name="family_name" value="<?= $v('family_name') ?>" placeholder="Enter your family name" maxlength="50" autocomplete="family-name" required></div>
                     <div class="field"><label for="name_extension">Name Extension <span class="optional">OPTIONAL</span></label><input type="text" id="name_extension" name="name_extension" value="<?= $v('name_extension') ?>" placeholder="e.g. Jr., III" maxlength="50"></div>
-                    <div class="field span-2"><label for="birthdate">Birthdate</label><input type="date" id="birthdate" name="birthdate" value="<?= $v('birthdate') ?>" autocomplete="bday" required></div>
+                    <div class="field"><label for="birthdate">Birthdate</label><input type="date" id="birthdate" name="birthdate" value="<?= $v('birthdate') ?>" autocomplete="bday" required></div>
+                    <div class="field"><label for="age">Age</label><input type="text" id="age" name="age" value="" placeholder="Auto-calculated" readonly></div>
                 </div>
             </section>
 
@@ -393,7 +411,7 @@ require __DIR__ . '/../app/includes/partials/auth_start.php';
                 <h2 id="step-title-2">Create your sign-in details.</h2>
                 <p class="panel-description">Choose a username and a strong password to keep your diary protected.</p>
                 <div class="form-grid">
-                    <div class="field span-2"><label for="username">Username</label><input type="text" id="username" name="username" value="<?= $v('username') ?>" placeholder="Choose a username (6–20 characters)" minlength="6" maxlength="20" autocomplete="username" required><small class="field-hint">Use 6–20 letters, numbers, or underscores.</small></div>
+                    <div class="field span-2"><label for="username">Username</label><input type="text" id="username" name="username" value="<?= $v('username') ?>" placeholder="Choose a username (6–20 characters)" minlength="6" maxlength="20" autocomplete="username" required><small class="field-hint">Use 6–20 letters, numbers, or underscores.</small><small class="field-hint" id="username-availability" aria-live="polite"></small></div>
                     <div class="field"><label for="password">Password</label><input type="password" id="password" name="password" placeholder="Create a strong password" minlength="8" maxlength="64" autocomplete="new-password" required></div>
                     <div class="field"><label for="confirm_password">Confirm Password</label><input type="password" id="confirm_password" name="confirm_password" placeholder="Enter your password again" minlength="8" maxlength="64" autocomplete="new-password" required></div>
                     <div class="password-meter-wrap span-2" aria-live="polite"><div class="password-meter-head"><span>Password strength</span><strong id="password-strength-label">Not checked</strong></div><div class="password-meter"><span id="password-strength-fill"></span></div><ul class="password-checklist" id="password-checklist"><li data-rule="length">At least 8 characters</li><li data-rule="letter">At least one letter</li><li data-rule="number">At least one number</li><li data-rule="match">Passwords match</li></ul></div>
@@ -447,7 +465,7 @@ require __DIR__ . '/../app/includes/partials/auth_start.php';
                 </div>
                 <div class="captcha-panel captcha-field">
                     <div><span class="captcha-kicker">SECURITY CHECK</span><h3>Prove you're human.</h3><p>Enter the six scrambled characters shown below. This helps protect new accounts from automated sign-ups.</p></div>
-                    <div class="captcha-image-row"><img id="register-captcha-image" src="captcha.php" alt="CAPTCHA with scrambled characters" width="230" height="72"><button class="btn btn-ghost captcha-refresh" type="button" onclick="refreshCaptcha('register-captcha-image')" aria-label="Refresh CAPTCHA">↻ <span>Refresh</span></button></div>
+                    <div class="captcha-image-row"><img id="register-captcha-image" src="captcha.php" alt="CAPTCHA with scrambled characters" width="230" height="72"><button class="btn btn-ghost captcha-refresh" type="button" data-captcha-refresh="register-captcha-image" aria-label="Refresh CAPTCHA">↻ <span>Refresh</span></button></div>
                     <div class="field"><label for="captcha">Enter the characters</label><input type="text" id="captcha" name="captcha" maxlength="6" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type the 6 characters" required></div>
                 </div>
                 <div class="verify-note"><span aria-hidden="true">✉</span><p>After you submit, we'll email you a six-digit code. Your account is created only after that code is verified.</p></div>
@@ -464,5 +482,4 @@ require __DIR__ . '/../app/includes/partials/auth_start.php';
     <p class="auth-links register-login-link"><span>Already have an account? <a href="login.php">Log in</a></span><span>Protected with secure verification</span></p>
 </div>
 <script src="assets/js/registration-wizard.js" defer></script>
-<script>function refreshCaptcha(id){const image=document.getElementById(id);if(image){image.src='captcha.php?refresh='+Date.now();}const field=document.getElementById('captcha');if(field){field.value='';}}</script>
 <?php require __DIR__ . '/../app/includes/partials/auth_end.php'; ?>

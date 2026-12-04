@@ -5,84 +5,120 @@ declare(strict_types=1);
 require_once __DIR__ . '/../app/includes/security.php';
 require_once __DIR__ . '/../app/includes/functions.php';
 require_once __DIR__ . '/../app/includes/captcha.php';
+require_once __DIR__ . '/../app/includes/auth.php';
 
 startSecureSession();
 
 if (isLoggedIn()) {
-    redirect('dashboard.php');
+    redirect(isAdmin() ? 'admin_dashboard.php' : 'dashboard.php');
 }
 
 $csrfToken = generateCsrfToken();
-// ---------------------------------------------------------------------
-// Log in (runs only when the form is submitted).
-// ---------------------------------------------------------------------
-require_once __DIR__ . '/../app/includes/auth.php';
+$pdo       = require __DIR__ . '/../app/includes/database.php';
 
-$pdo = require __DIR__ . '/../app/includes/database.php';
-
-$errors  = [];
-$success = pullFlash('success');
-$info    = pullFlash('info');
-if (isset($_GET['idle']) && $_GET['idle'] === '1') { $info = 'You were logged out because of 15 minutes of inactivity.'; }
-$old     = ['username' => ''];
+$errors          = [];
+$success         = pullFlash('success');
+$info            = pullFlash('info');
+$lockoutSeconds  = 0;
+if (isset($_GET['idle']) && $_GET['idle'] === '1') {
+    $info = 'You were logged out due to inactivity.';
+}
+$old = ['username' => ''];
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf_token'))) {
+    logSecurityEvent($pdo, null, 'CSRF_REJECTED', 'Login form CSRF mismatch', postString('username'));
     $errors[] = 'Your session expired. Please try again.';
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && !verifyCaptchaAnswer(postString('captcha'))) {
+    logSecurityEvent($pdo, null, 'CAPTCHA_FAILED', 'Login form CAPTCHA failed', postString('username'));
     $errors[] = 'The CAPTCHA characters did not match. Please try again.';
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $username = postString('username');
-    $password = postString('password', false);
-    $old['username'] = mb_substr($username, 0, 20);
+    $username        = postString('username');
+    $password        = postString('password', false);
+    $old['username'] = mb_substr($username, 0, USERNAME_MAX_LENGTH);
 
     if ($username === '' || $password === '') {
         $errors[] = 'Please enter your username and password.';
     } else {
         try {
             if (isIpBlocked($pdo)) {
-                $errors[] = 'Login from this IP address is temporarily blocked because too many failed attempts were detected. Please try again after 10 minutes.';
+                $errors[] = 'Login from this IP address is temporarily blocked due to too many failed attempts. Please try again later.';
             } else {
                 $remaining = accountLockoutRemaining($pdo, $username);
                 if ($remaining > 0) {
-                    $errors[] = 'This account is temporarily locked. Please wait ' . $remaining . ' second(s).';
+                    $lockoutSeconds = $remaining;
+                    $errors[]       = 'Too many failed attempts. Please wait before trying again.';
                 } else {
                     $stmt = $pdo->prepare(
-                        "SELECT id_number, password, account_status FROM users WHERE username = :username LIMIT 1"
+                        "SELECT id_number, username, email, password, account_status, role
+                         FROM users
+                         WHERE username = :username
+                         LIMIT 1"
                     );
                     $stmt->execute(['username' => $username]);
-                    $user = $stmt->fetch();
-                    $hash = is_array($user) ? (string) $user['password'] : password_hash(bin2hex(random_bytes(8)), PASSWORD_DEFAULT);
+                    $user       = $stmt->fetch();
+                    $hash       = is_array($user) ? (string) $user['password'] : password_hash(bin2hex(random_bytes(8)), PASSWORD_DEFAULT);
                     $passwordOk = password_verify($password, $hash) && is_array($user);
 
                     if ($passwordOk && $user['account_status'] === 'active') {
-                        recordLoginAttempt($pdo, $user['id_number'], $username, true);
-                        resetAccountLoginFailures($pdo, $username);
                         if (password_needs_rehash($hash, PASSWORD_DEFAULT)) {
                             $pdo->prepare("UPDATE users SET password = :password WHERE id_number = :id_number")
                                 ->execute(['password' => password_hash($password, PASSWORD_DEFAULT), 'id_number' => $user['id_number']]);
                         }
-                        session_regenerate_id(true);
-                        $_SESSION['id_number'] = $user['id_number'];
-                        $_SESSION['last_activity'] = time();
-                        unset($_SESSION['csrf_token'], $_SESSION['otp_flow'], $_SESSION['pending_registration'], $_SESSION['password_reset'], $_SESSION['forgot_password_available']);
-                        logSecurityEvent($pdo, $user['id_number'], 'login_success');
-                        redirect('dashboard.php');
-                    }
 
-                    $knownId = is_array($user) ? $user['id_number'] : null;
-                    recordLoginAttempt($pdo, $knownId, $username, false);
-                    $lockSeconds = recordAccountLoginFailure($pdo, $username);
-                    $state = getAccountLoginState($pdo, $username);
-                    if ((int) $state['failed_attempts'] >= 2) {
-                        $_SESSION['forgot_password_available'] = true;
-                    }
-                    logSecurityEvent($pdo, $knownId, $passwordOk ? 'login_blocked_disabled_account' : 'login_failed');
-                    if ($lockSeconds > 0) {
-                        $errors[] = 'Too many failed attempts. Your account is locked for ' . $lockSeconds . ' seconds.';
-                    } elseif ($passwordOk) {
-                        $errors[] = 'This account has been disabled.';
+                        // Step 2: Send 6-digit login OTP (do NOT create authenticated session yet).
+                        $otpResult = issueOtp($pdo, (string) $user['email'], 'login');
+                        if (!$otpResult['ok']) {
+                            if ($otpResult['reason'] === 'cooldown') {
+                                $errors[] = 'A verification code was just sent. Please wait ' . $otpResult['wait'] . ' second(s) and try again.';
+                            } else {
+                                $errors[] = 'Too many OTP requests. Please try again after 15 minutes.';
+                            }
+                        } elseif (!sendOtpEmail((string) $user['email'], (string) $otpResult['code'], 'login')) {
+                            $errors[] = 'We could not send your log-in verification code. Please try again.';
+                        } else {
+                            $_SESSION['otp_flow'] = [
+                                'purpose'   => 'login',
+                                'email'     => (string) $user['email'],
+                                'id_number' => (string) $user['id_number'],
+                                'username'  => (string) $user['username'],
+                                'role'      => (string) ($user['role'] ?? 'user'),
+                            ];
+                            logSecurityEvent($pdo, (string) $user['id_number'], 'OTP_SENT', 'Login OTP emailed', (string) $user['username']);
+                            flash('info', 'We sent a ' . OTP_LENGTH . '-digit log-in code to ' . maskEmail((string) $user['email']) . '. It expires in ' . OTP_LIFETIME_MINUTES . ' minutes.');
+                            redirect('verify_otp.php');
+                        }
                     } else {
-                        $errors[] = 'Incorrect username or password.';
+                        // Identical error for wrong username, wrong password, or disabled account.
+                        $knownId = is_array($user) ? (string) $user['id_number'] : null;
+                        recordLoginAttempt($pdo, $knownId, $username, false);
+                        checkAndRecordIpBlock($pdo, $username);
+                        $failInfo = recordAccountFailureDetailed($pdo, $username);
+
+                        if ($failInfo['attempts'] >= FORGOT_PW_AFTER_FAILS) {
+                            $_SESSION['forgot_password_available'] = true;
+                        }
+
+                        logSecurityEvent($pdo, $knownId, 'LOGIN_FAILED', 'Invalid login attempt', $username);
+
+                        if ($failInfo['seconds'] > 0) {
+                            $lockoutSeconds = $failInfo['seconds'];
+                            logSecurityEvent(
+                                $pdo,
+                                $knownId,
+                                'LOCKOUT_TIER_' . $failInfo['level'],
+                                'Account locked for ' . $failInfo['seconds'] . ' seconds',
+                                $username
+                            );
+
+                            // Alert owner once per tier — never for nonexistent usernames.
+                            if ($failInfo['new_tier'] && is_array($user)) {
+                                sendSecurityAlertEmail($pdo, $user, 'lockout', $failInfo);
+                            }
+
+                            $errors[] = 'Too many failed attempts. Your account is temporarily locked.';
+                        } else {
+                            $errors[] = 'Invalid username or password.';
+                        }
                     }
                 }
             }
@@ -104,12 +140,14 @@ require __DIR__ . '/../app/includes/partials/auth_start.php';
 
         <?php require __DIR__ . '/../app/includes/partials/alerts.php'; ?>
 
+        <?php if ($lockoutSeconds > 0): ?>
+            <div class="error-message" id="lockout-banner" data-lockout-seconds="<?= (int) $lockoutSeconds ?>" role="alert">
+                <p>Account locked. Please wait <strong id="lockout-timer"><?= (int) $lockoutSeconds ?></strong> second(s) before trying again.</p>
+            </div>
+        <?php endif; ?>
+
         <form class="form" action="login.php" method="POST">
-            <input
-                type="hidden"
-                name="csrf_token"
-                value="<?= e($csrfToken) ?>"
-            >
+            <input type="hidden" name="csrf_token" value="<?= e($csrfToken) ?>">
 
             <div class="field">
                 <label for="username">Username</label>
@@ -119,8 +157,8 @@ require __DIR__ . '/../app/includes/partials/auth_start.php';
                     name="username"
                     value="<?= e($old['username']) ?>"
                     autocomplete="username"
-                    minlength="6"
-                    maxlength="20"
+                    minlength="<?= (int) USERNAME_MIN_LENGTH ?>"
+                    maxlength="<?= (int) USERNAME_MAX_LENGTH ?>"
                     required
                 >
             </div>
@@ -140,18 +178,19 @@ require __DIR__ . '/../app/includes/partials/auth_start.php';
                 <label for="captcha">Security check</label>
                 <div class="captcha-image-row">
                     <img id="login-captcha-image" src="captcha.php" alt="CAPTCHA with scrambled characters" width="230" height="72">
-                    <button class="btn btn-secondary" type="button" onclick="refreshCaptcha('login-captcha-image')" aria-label="Refresh CAPTCHA">Refresh</button>
+                    <button class="btn btn-secondary" type="button" data-captcha-refresh="login-captcha-image" aria-label="Refresh CAPTCHA">Refresh</button>
                 </div>
                 <input type="text" id="captcha" name="captcha" maxlength="6" autocomplete="off" autocapitalize="off" spellcheck="false" required aria-describedby="captcha-help">
                 <small id="captcha-help" class="hint">Enter the six characters shown in the image. CAPTCHA is case-insensitive.</small>
             </div>
 
-            <button class="btn btn-primary btn-block" type="submit">Log In</button>
+            <button class="btn btn-primary btn-block" id="login-submit-btn" type="submit" <?= $lockoutSeconds > 0 ? 'disabled' : '' ?>>Log In</button>
         </form>
 
         <p class="auth-links">
-            <?php if (!empty($_SESSION['forgot_password_available'])): ?><a href="forgot_password.php">Forgot Password?</a><?php endif; ?>
-            <span>Don't have an account? <a href="register.php">Register here</a></span>
+            <?php if (!empty($_SESSION['forgot_password_available'])): ?>
+                <a href="forgot_password.php">Forgot Password? Reset Here</a>
+            <?php endif; ?>
+            <span>Don't have an account? <a id="register-link" href="register.php" <?= $lockoutSeconds > 0 ? 'class="is-disabled" aria-disabled="true" tabindex="-1"' : '' ?>>Please register here</a></span>
         </p>
-<script>function refreshCaptcha(id){const image=document.getElementById(id);image.src='captcha.php?refresh='+Date.now();const field=document.getElementById('captcha');if(field)field.value='';}</script>
 <?php require __DIR__ . '/../app/includes/partials/auth_end.php'; ?>

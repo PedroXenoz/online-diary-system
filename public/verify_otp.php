@@ -4,24 +4,19 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../app/includes/security.php';
 require_once __DIR__ . '/../app/includes/functions.php';
-
-startSecureSession();
-
-$csrfToken = generateCsrfToken();
-// ---------------------------------------------------------------------
-// Confirm the e-mailed code (runs only when the form is submitted).
-//   registration   -> create the account, then go to the login page
-//   password_reset -> allow the password to be changed on reset_password.php
-// ---------------------------------------------------------------------
 require_once __DIR__ . '/../app/includes/auth.php';
 
-$pdo = require __DIR__ . '/../app/includes/database.php';
+startSecureSession();
+sendNoCacheHeaders();
+
+$csrfToken = generateCsrfToken();
+$pdo       = require __DIR__ . '/../app/includes/database.php';
 
 $flow = $_SESSION['otp_flow'] ?? null;
 
 if (
     !is_array($flow)
-    || !in_array($flow['purpose'] ?? null, ['registration', 'password_reset'], true)
+    || !in_array($flow['purpose'] ?? null, ['registration', 'login', 'password_reset'], true)
     || !is_string($flow['email'] ?? null)
 ) {
     redirect('login.php');
@@ -29,13 +24,39 @@ if (
 
 $purpose   = $flow['purpose'];
 $flowEmail = $flow['email'];
+$flowUser  = (string) ($flow['username'] ?? '');
+$flowId    = isset($flow['id_number']) ? (string) $flow['id_number'] : null;
 
 $errors  = [];
 $success = '';
 $info    = pullFlash('info');
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf_token'))) {
+    logSecurityEvent($pdo, $flowId, 'CSRF_REJECTED', 'OTP form CSRF mismatch (' . $purpose . ')', $flowUser);
     $errors[] = 'Your session expired. Please try again.';
+} elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && postString('action') === 'resend') {
+    try {
+        if ($flowUser === '' && $purpose === 'password_reset') {
+            $errors[] = 'Please start recovery again to request a new code.';
+        } else {
+            $otpResult = issueOtp($pdo, $flowEmail, $purpose);
+            if (!$otpResult['ok']) {
+                if ($otpResult['reason'] === 'cooldown') {
+                    $errors[] = 'Please wait ' . $otpResult['wait'] . ' second(s) before requesting a new code.';
+                } else {
+                    $errors[] = 'Maximum resend limit reached (3 resends per 15 minutes). Please try again later.';
+                }
+            } elseif (!sendOtpEmail($flowEmail, (string) $otpResult['code'], $purpose)) {
+                $errors[] = 'Could not resend verification email. Please try again.';
+            } else {
+                logSecurityEvent($pdo, $flowId, 'OTP_SENT', 'OTP resent (' . $purpose . ')', $flowUser);
+                $info = 'A new ' . OTP_LENGTH . '-digit code has been sent to ' . maskEmail($flowEmail) . '.';
+            }
+        }
+    } catch (Throwable $exception) {
+        handleApplicationError($exception, 'OTP resend failed');
+        $errors[] = 'Something went wrong. Please try again.';
+    }
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $code = postString('otp');
 
@@ -46,21 +67,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf
             $status = verifyOtp($pdo, $flowEmail, $purpose, $code);
         } catch (PDOException $exception) {
             handleApplicationError($exception, 'OTP verification failed');
-            $status = 'error';
+            $status   = 'error';
             $errors[] = 'Something went wrong. Please try again.';
         }
 
         if ($status === 'locked') {
+            logSecurityEvent($pdo, $flowId, 'OTP_FAILED', 'OTP cancelled after max wrong attempts (' . $purpose . ')', $flowUser);
             unset($_SESSION['otp_flow'], $_SESSION['pending_registration']);
-            flash('info', 'Too many incorrect codes. Please start again to get a new code.');
-            redirect($purpose === 'registration' ? 'register.php' : 'forgot_password.php');
+            flash('info', 'Too many incorrect codes. Your OTP was cancelled. Please start again to get a new code.');
+            $backMap = [
+                'registration'   => 'register.php',
+                'login'          => 'login.php',
+                'password_reset' => 'forgot_password.php',
+            ];
+            redirect($backMap[$purpose]);
         }
 
         if ($status === 'invalid') {
+            logSecurityEvent($pdo, $flowId, 'OTP_FAILED', 'Invalid or expired OTP (' . $purpose . ')', $flowUser);
             $errors[] = 'That code is incorrect or has expired.';
         }
 
-        // ---- Code accepted ------------------------------------------------
+        // ---- Code accepted: Registration ---------------------------------
         if ($status === 'ok' && $purpose === 'registration') {
             $pending = $_SESSION['pending_registration'] ?? null;
 
@@ -128,24 +156,46 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf
                 handleApplicationError($exception, 'Could not create account');
                 unset($_SESSION['otp_flow'], $_SESSION['pending_registration']);
 
-                // SQLSTATE 23000 = duplicate ID number, e-mail or username.
                 flash('info', $exception->getCode() === '23000'
                     ? 'An account with those details already exists.'
                     : 'We could not create your account. Please try registering again.');
                 redirect('register.php');
             }
 
-            logSecurityEvent($pdo, $user['id_number'], 'registration_completed');
+            logSecurityEvent($pdo, $user['id_number'], 'REGISTERED', 'Account saved', (string) $user['username']);
+            logSecurityEvent($pdo, $user['id_number'], 'ACCOUNT_VERIFIED', 'Registration OTP accepted', (string) $user['username']);
 
             unset($_SESSION['otp_flow'], $_SESSION['pending_registration']);
-            flash('success', 'Your account has been created. You can now log in.');
+            flash('success', 'Your account has been verified and created. You can now log in.');
             redirect('login.php');
         }
 
+        // ---- Code accepted: Log-in 2FA -----------------------------------
+        if ($status === 'ok' && $purpose === 'login') {
+            $idNumber = (string) ($flow['id_number'] ?? '');
+            $username = (string) ($flow['username'] ?? '');
+            $role     = (string) ($flow['role'] ?? 'user');
+
+            recordLoginAttempt($pdo, $idNumber, $username, true);
+            resetAccountLoginFailures($pdo, $username);
+
+            session_regenerate_id(true);
+            $_SESSION['id_number']     = $idNumber;
+            $_SESSION['username']      = $username;
+            $_SESSION['user_role']     = $role;
+            $_SESSION['last_activity'] = time();
+
+            unset($_SESSION['csrf_token'], $_SESSION['otp_flow'], $_SESSION['pending_registration'], $_SESSION['password_reset'], $_SESSION['forgot_password_available']);
+            logSecurityEvent($pdo, $idNumber, 'LOGIN_SUCCESS', 'Password and OTP verified', $username);
+
+            redirect($role === 'admin' ? 'admin_dashboard.php' : 'dashboard.php');
+        }
+
+        // ---- Code accepted: Password Reset -------------------------------
         if ($status === 'ok' && $purpose === 'password_reset') {
             try {
                 $stmt = $pdo->prepare(
-                    "SELECT id_number
+                    "SELECT id_number, username
                      FROM users
                      WHERE email = :email AND account_status = 'active'
                      LIMIT 1"
@@ -163,18 +213,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !validateCsrfToken(postString('csrf
                 session_regenerate_id(true);
                 unset($_SESSION['otp_flow']);
 
-                // Valid for 15 minutes; reset_password.php checks this.
                 $_SESSION['password_reset'] = [
                     'id_number' => $user['id_number'],
                     'expires'   => time() + 900,
                 ];
 
-                logSecurityEvent($pdo, $user['id_number'], 'password_reset_code_verified');
+                logSecurityEvent($pdo, $user['id_number'], 'OTP_VERIFIED', 'Password reset OTP verified', (string) $user['username']);
                 redirect('reset_password.php');
             }
         }
     }
 }
+
+$resendWait = otpResendCooldownRemaining($pdo, $flowEmail, $purpose);
 ?>
 
 <?php
@@ -182,17 +233,14 @@ $page_title = 'Verify OTP | Online Diary';
 require __DIR__ . '/../app/includes/partials/auth_start.php';
 ?>
 
-        <h1>Verify Your Email</h1>
-        <p class="lead">Enter the six-digit verification code sent to your email.</p>
+        <h1>Verify Your Code</h1>
+        <p class="lead">Enter the <?= (int) OTP_LENGTH ?>-digit verification code sent to your email.</p>
 
         <?php require __DIR__ . '/../app/includes/partials/alerts.php'; ?>
 
         <form class="form" action="verify_otp.php" method="POST">
-            <input
-                type="hidden"
-                name="csrf_token"
-                value="<?= e($csrfToken) ?>"
-            >
+            <input type="hidden" name="csrf_token" value="<?= e($csrfToken) ?>">
+            <input type="hidden" name="action" value="verify">
 
             <div class="field">
                 <label for="otp">Verification Code</label>
@@ -202,14 +250,28 @@ require __DIR__ . '/../app/includes/partials/auth_start.php';
                     name="otp"
                     autocomplete="one-time-code"
                     inputmode="numeric"
-                    pattern="[0-9]{6}"
-                    minlength="6"
-                    maxlength="6"
+                    pattern="[0-9]{<?= (int) OTP_LENGTH ?>}"
+                    minlength="<?= (int) OTP_LENGTH ?>"
+                    maxlength="<?= (int) OTP_LENGTH ?>"
                     required
                 >
             </div>
 
             <button class="btn btn-primary btn-block" type="submit">Verify Code</button>
+        </form>
+
+        <form class="form" action="verify_otp.php" method="POST">
+            <input type="hidden" name="csrf_token" value="<?= e($csrfToken) ?>">
+            <input type="hidden" name="action" value="resend">
+            <button
+                class="btn btn-ghost btn-block"
+                id="resend-otp-btn"
+                type="submit"
+                data-resend-wait="<?= (int) $resendWait ?>"
+                <?= $resendWait > 0 ? 'disabled' : '' ?>
+            >
+                <?= $resendWait > 0 ? 'Resend OTP (' . (int) $resendWait . 's)' : 'Resend OTP' ?>
+            </button>
         </form>
 
         <p class="auth-links"><a href="login.php">Return to Login</a></p>

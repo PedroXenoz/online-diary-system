@@ -64,6 +64,15 @@
                 var password = document.getElementById('password');
                 field.setCustomValidity(field.value && password && field.value !== password.value ? 'The passwords do not match.' : '');
             }
+            if (field.id === 'birthdate') {
+                var ageVal = calculateAge(field.value);
+                field.setCustomValidity(ageVal !== null && ageVal < 18 ? 'You must be at least 18 years old to register.' : '');
+            }
+            if (field.id === 'password') {
+                var pwVal = field.value;
+                var weak = pwVal.length < 8 || pwVal.length > 64 || !/[A-Za-z\p{L}]/u.test(pwVal) || !/\d/.test(pwVal);
+                field.setCustomValidity(weak ? 'Weak password cannot be submitted. Use 8–64 chars with at least one letter and one number.' : '');
+            }
             if (!field.checkValidity()) {
                 field.reportValidity();
                 field.focus();
@@ -126,6 +135,66 @@
         if (element) element.textContent = text || 'Not provided yet';
     }
 
+    /* Auto-calculate read-only age from birthdate */
+    var birthdateInput = document.getElementById('birthdate');
+    var ageInput = document.getElementById('age');
+    function calculateAge(dateStr) {
+        if (!dateStr) return null;
+        var parts = dateStr.split('-');
+        if (parts.length !== 3) return null;
+        var dob = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+        if (isNaN(dob.getTime())) return null;
+        var today = new Date();
+        var age = today.getFullYear() - dob.getFullYear();
+        var m = today.getMonth() - dob.getMonth();
+        if (m < 0 || (m === 0 && today.getDate() < dob.getDate())) age--;
+        return age;
+    }
+    function syncAge() {
+        if (!birthdateInput || !ageInput) return;
+        var age = calculateAge(birthdateInput.value);
+        ageInput.value = age !== null && age >= 0 ? String(age) : '';
+        birthdateInput.setCustomValidity(age !== null && age < 18 ? 'You must be at least 18 years old to register.' : '');
+    }
+    if (birthdateInput && ageInput) {
+        birthdateInput.addEventListener('change', syncAge);
+        birthdateInput.addEventListener('input', syncAge);
+        syncAge();
+    }
+
+    /* Live username availability check */
+    var usernameInput = document.getElementById('username');
+    var usernameHint = document.getElementById('username-availability');
+    var usernameTimer = null;
+    if (usernameInput && usernameHint) {
+        usernameInput.addEventListener('input', function () {
+            clearTimeout(usernameTimer);
+            var val = usernameInput.value.trim();
+            if (!/^[A-Za-z0-9_]{6,20}$/.test(val)) {
+                usernameHint.textContent = '';
+                return;
+            }
+            usernameHint.textContent = 'Checking availability…';
+            usernameTimer = setTimeout(function () {
+                fetch('check_username.php?username=' + encodeURIComponent(val))
+                    .then(function (r) { return r.json(); })
+                    .then(function (data) {
+                        if (usernameInput.value.trim() !== val) return;
+                        if (!data.valid) {
+                            usernameHint.textContent = '';
+                        } else if (data.available) {
+                            usernameHint.textContent = 'Username is available.';
+                            usernameHint.style.color = '#166534';
+                        } else {
+                            usernameHint.textContent = 'That username is already taken.';
+                            usernameHint.style.color = '#b91c1c';
+                        }
+                    })
+                    .catch(function () { usernameHint.textContent = ''; });
+            }, 300);
+        });
+    }
+
     /* Live password feedback. This is guidance only; PHP enforces the policy. */
     var password = document.getElementById('password');
     var confirm = document.getElementById('confirm_password');
@@ -145,13 +214,28 @@
             var item = checklist && checklist.querySelector('[data-rule="' + key + '"]');
             if (item) item.classList.toggle('is-met', rules[key]);
         });
-        var score = [rules.length, rules.letter, rules.number, /[^A-Za-z0-9]/.test(text)].filter(Boolean).length;
-        var labels = ['Not checked', 'Weak', 'Fair', 'Good', 'Strong'];
-        if (strengthLabel) strengthLabel.textContent = text ? labels[score] : 'Not checked';
+        var meetsCore = rules.length && rules.letter && rules.number;
+        var hasSpecial = /[^A-Za-z0-9]/.test(text);
+        var label = 'Not checked';
+        var score = 0;
+        if (text) {
+            if (!meetsCore) {
+                label = 'Weak';
+                score = 1;
+            } else if (text.length >= 12 && hasSpecial) {
+                label = 'Strong';
+                score = 4;
+            } else {
+                label = 'Medium';
+                score = 3;
+            }
+        }
+        if (strengthLabel) strengthLabel.textContent = label;
         if (strengthFill) {
             strengthFill.style.width = (text ? score * 25 : 0) + '%';
             strengthFill.setAttribute('data-strength', text ? String(score) : '0');
         }
+        password.setCustomValidity(text && !meetsCore ? 'Weak password cannot be submitted.' : '');
         confirm.setCustomValidity(confirm.value && confirm.value !== text ? 'The passwords do not match.' : '');
     }
     if (password && confirm) {

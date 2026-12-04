@@ -29,4 +29,5 @@ if (ini_get('session.use_cookies')) {
 session_destroy();
 
 // Return to the login page.
-redirect('login.php');
+$suffix = (isset($_GET['idle']) && $_GET['idle'] === '1') ? '?idle=1' : '';
+redirect('login.php' . $suffix);

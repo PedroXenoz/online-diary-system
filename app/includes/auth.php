@@ -5,26 +5,11 @@ declare(strict_types=1);
 /**
  * app/includes/auth.php
  *
- * Helpers shared by the registration, login, OTP and password-recovery pages.
- * Load it AFTER security.php and functions.php:
- *
- *     require_once __DIR__ . '/../app/includes/auth.php';
- *
- * Nothing in here changes your existing include files.
+ * Security, encryption, logging, lockout, OTP, and alert helpers.
  */
 
+require_once __DIR__ . '/settings.php';
 require_once __DIR__ . '/error_handler.php';
-
-// ---- Settings you may want to change -----------------------------------
-const OTP_LENGTH            = 6;    // digits in the e-mailed code
-const OTP_LIFETIME_MINUTES  = 5;   // how long a code stays valid
-const OTP_MAX_ATTEMPTS      = 5;    // wrong guesses allowed per code
-const OTP_RESEND_SECONDS    = 60;   // minimum wait between two codes
-const LOGIN_MAX_FAILURES    = 9;    // account lockout escalation uses 3, 6, and 9 failures
-const LOGIN_IP_MAX_FAILURES = 10;   // failed attempts from any account on one IP
-const LOGIN_WINDOW_MINUTES  = 10;   // ... within this many minutes
-const PASSWORD_HISTORY_LIMIT = 5;   // old passwords that cannot be reused
-
 
 // ==========================================================================
 // Small request / session helpers
@@ -80,31 +65,125 @@ function maskEmail(string $email): string
     return mb_substr($parts[0], 0, 1) . '****@' . $parts[1];
 }
 
-
-// ==========================================================================
-// Logging and login throttling (tables: security_logs, login_attempts)
-// ==========================================================================
-
-/** Write a row to security_logs. A logging failure never breaks the page. */
-function logSecurityEvent(PDO $pdo, ?string $idNumber, string $eventType, ?string $details = null): void
+/** Build a base URL for links inside alert emails. */
+function appBaseUrl(): string
 {
+    $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+    $host   = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    $dir    = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/public/login.php')), '/');
+    return "{$scheme}://{$host}{$dir}";
+}
+
+// ==========================================================================
+// Encryption at rest (AES-256-CBC with random IV)
+// ==========================================================================
+
+function getEncryptionKeyBytes(): string
+{
+    $config = require dirname(__DIR__, 2) . '/private/config.php';
+    $raw = trim((string) ($config['encryption_key'] ?? ''));
+
+    if ($raw === '' || $raw === 'REPLACE_WITH_YOUR_32_BYTE_SECRET_KEY') {
+        // Fallback so local testing never crashes if config.php has not added encryption_key yet.
+        $raw = (string) ($config['db_name'] ?? 'online_diary_db') . '|' . (string) ($config['smtp_username'] ?? '');
+    }
+
+    return hash('sha256', $raw, true);
+}
+
+/** Encrypt a sensitive string using AES-256-CBC with a fresh random IV. */
+function encryptSensitiveValue(string $plaintext): string
+{
+    if ($plaintext === '') {
+        return '';
+    }
+
+    $ivLen = openssl_cipher_iv_length(ENCRYPTION_CIPHER);
+    $iv    = random_bytes($ivLen);
+    $raw   = openssl_encrypt($plaintext, ENCRYPTION_CIPHER, getEncryptionKeyBytes(), OPENSSL_RAW_DATA, $iv);
+
+    if ($raw === false) {
+        throw new RuntimeException('Encryption failed.');
+    }
+
+    return 'enc:v1:' . base64_encode($iv . $raw);
+}
+
+/** Decrypt a stored value. Plain legacy values without the prefix are returned as-is. */
+function decryptSensitiveValue(?string $stored): string
+{
+    if ($stored === null || $stored === '') {
+        return '';
+    }
+
+    if (!str_starts_with($stored, 'enc:v1:')) {
+        return $stored;
+    }
+
+    $decoded = base64_decode(substr($stored, 7), true);
+    $ivLen   = openssl_cipher_iv_length(ENCRYPTION_CIPHER);
+
+    if ($decoded === false || strlen($decoded) <= $ivLen) {
+        return '';
+    }
+
+    $iv         = substr($decoded, 0, $ivLen);
+    $ciphertext = substr($decoded, $ivLen);
+    $plain      = openssl_decrypt($ciphertext, ENCRYPTION_CIPHER, getEncryptionKeyBytes(), OPENSSL_RAW_DATA, $iv);
+
+    return $plain === false ? '' : $plain;
+}
+
+// ==========================================================================
+// Activity logging & login throttling
+// ==========================================================================
+
+/** Write an append-only row to security_logs. */
+function logSecurityEvent(
+    PDO $pdo,
+    ?string $idNumber,
+    string $eventType,
+    ?string $details = null,
+    ?string $usernameTyped = null
+): void {
     try {
         $agent = substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 500);
+        $typed = $usernameTyped !== null && $usernameTyped !== '' ? mb_substr($usernameTyped, 0, 50) : null;
 
-        $stmt = $pdo->prepare(
-            "INSERT INTO security_logs
-                (id_number, event_type, ip_address, user_agent, details)
-             VALUES
-                (:id_number, :event_type, :ip_address, :user_agent, :details)"
-        );
-
-        $stmt->execute([
-            'id_number'  => $idNumber,
-            'event_type' => $eventType,
-            'ip_address' => clientIp(),
-            'user_agent' => $agent !== '' ? $agent : null,
-            'details'    => $details,
-        ]);
+        try {
+            $stmt = $pdo->prepare(
+                "INSERT INTO security_logs
+                    (id_number, username_typed, event_type, ip_address, user_agent, details)
+                 VALUES
+                    (:id_number, :username_typed, :event_type, :ip_address, :user_agent, :details)"
+            );
+            $stmt->execute([
+                'id_number'      => $idNumber,
+                'username_typed' => $typed,
+                'event_type'     => $eventType,
+                'ip_address'     => clientIp(),
+                'user_agent'     => $agent !== '' ? $agent : null,
+                'details'        => $details,
+            ]);
+        } catch (PDOException $columnError) {
+            // Backwards compatibility if security_logs lacks username_typed column.
+            if ($columnError->getCode() !== '42S22') {
+                throw $columnError;
+            }
+            $stmt = $pdo->prepare(
+                "INSERT INTO security_logs
+                    (id_number, event_type, ip_address, user_agent, details)
+                 VALUES
+                    (:id_number, :event_type, :ip_address, :user_agent, :details)"
+            );
+            $stmt->execute([
+                'id_number'  => $idNumber,
+                'event_type' => $eventType,
+                'ip_address' => clientIp(),
+                'user_agent' => $agent !== '' ? $agent : null,
+                'details'    => $details,
+            ]);
+        }
     } catch (Throwable $error) {
         handleApplicationError($error, 'Could not write security log');
     }
@@ -123,7 +202,7 @@ function recordLoginAttempt(PDO $pdo, ?string $idNumber, string $username, bool 
 
         $stmt->execute([
             'id_number'      => $idNumber,
-            'username'       => mb_substr($username, 0, 20),
+            'username'       => mb_substr($username, 0, USERNAME_MAX_LENGTH),
             'ip_address'     => clientIp(),
             'was_successful' => $wasSuccessful ? 1 : 0,
         ]);
@@ -132,95 +211,166 @@ function recordLoginAttempt(PDO $pdo, ?string $idNumber, string $username, bool 
     }
 }
 
-/**
- * True when there were too many recent failed logins for this username
- * (counted since that username's last successful login) or from this IP.
- */
+/** True when this IP has active block or >= LOGIN_IP_MAX_FAILURES in the window. */
 function isIpBlocked(PDO $pdo): bool
 {
+    $ip     = clientIp();
+    $window = (int) LOGIN_WINDOW_MINUTES;
+
+    try {
+        $blockStmt = $pdo->prepare(
+            "SELECT COUNT(*) FROM ip_blocks WHERE ip_address = :ip AND blocked_until > NOW()"
+        );
+        $blockStmt->execute(['ip' => $ip]);
+        if ((int) $blockStmt->fetchColumn() > 0) {
+            return true;
+        }
+    } catch (Throwable $ignored) {
+        // Table may not exist before SQL migration; fall back to login_attempts check.
+    }
+
     $stmt = $pdo->prepare(
         "SELECT COUNT(*) FROM login_attempts
          WHERE was_successful = 0 AND ip_address = :ip
-           AND attempted_at > (NOW() - INTERVAL 10 MINUTE)"
+           AND attempted_at > (NOW() - INTERVAL {$window} MINUTE)"
     );
-    $stmt->execute(['ip' => clientIp()]);
-    return (int) $stmt->fetchColumn() >= 10;
+    $stmt->execute(['ip' => $ip]);
+
+    return (int) $stmt->fetchColumn() >= LOGIN_IP_MAX_FAILURES;
 }
 
-/** Read the lockout record for a username. Requires the migration SQL. */
+/** Record an IP block in ip_blocks and security_logs when threshold is reached. */
+function checkAndRecordIpBlock(PDO $pdo, string $usernameTyped): void
+{
+    $ip     = clientIp();
+    $window = (int) LOGIN_WINDOW_MINUTES;
+
+    $stmt = $pdo->prepare(
+        "SELECT COUNT(*) FROM login_attempts
+         WHERE was_successful = 0 AND ip_address = :ip
+           AND attempted_at > (NOW() - INTERVAL {$window} MINUTE)"
+    );
+    $stmt->execute(['ip' => $ip]);
+    $failures = (int) $stmt->fetchColumn();
+
+    if ($failures < LOGIN_IP_MAX_FAILURES) {
+        return;
+    }
+
+    try {
+        $exists = $pdo->prepare(
+            "SELECT COUNT(*) FROM ip_blocks WHERE ip_address = :ip AND blocked_until > NOW()"
+        );
+        $exists->execute(['ip' => $ip]);
+        if ((int) $exists->fetchColumn() === 0) {
+            $minutes = (int) IP_BLOCK_MINUTES;
+            $pdo->prepare(
+                "INSERT INTO ip_blocks (ip_address, failure_count, blocked_until)
+                 VALUES (:ip, :count, DATE_ADD(NOW(), INTERVAL {$minutes} MINUTE))"
+            )->execute(['ip' => $ip, 'count' => $failures]);
+
+            logSecurityEvent(
+                $pdo,
+                null,
+                'IP_BLOCKED',
+                "IP blocked for {$minutes} minutes after {$failures} failures",
+                $usernameTyped
+            );
+        }
+    } catch (Throwable $error) {
+        handleApplicationError($error, 'Could not record IP block');
+    }
+}
+
+/** Read the lockout record for a username. */
 function getAccountLoginState(PDO $pdo, string $username): array
 {
     $stmt = $pdo->prepare(
         "SELECT failed_attempts, lockout_level, lockout_until
          FROM account_login_security WHERE username_key = :username LIMIT 1"
     );
-    $stmt->execute(['username' => mb_strtolower(mb_substr($username, 0, 20))]);
+    $stmt->execute(['username' => mb_strtolower(mb_substr($username, 0, USERNAME_MAX_LENGTH))]);
     $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
     return is_array($row) ? $row : ['failed_attempts' => 0, 'lockout_level' => 0, 'lockout_until' => null];
 }
 
 function accountLockoutRemaining(PDO $pdo, string $username): int
 {
     $state = getAccountLoginState($pdo, $username);
-    if (empty($state['lockout_until'])) return 0;
+    if (empty($state['lockout_until'])) {
+        return 0;
+    }
     $until = strtotime((string) $state['lockout_until']);
     return $until > time() ? $until - time() : 0;
 }
 
-/** Record a failed password and apply 15/30/60-second lockout tiers. */
-function recordAccountLoginFailure(PDO $pdo, string $username): int
+/**
+ * Record a failed auth attempt and apply progressive lockout tiers (15/30/60s).
+ * Returns ['seconds' => int, 'level' => int, 'attempts' => int, 'new_tier' => bool].
+ */
+function recordAccountFailureDetailed(PDO $pdo, string $username): array
 {
-    $key = mb_strtolower(mb_substr($username, 0, 20));
+    $key = mb_strtolower(mb_substr($username, 0, USERNAME_MAX_LENGTH));
     $pdo->prepare(
         "INSERT INTO account_login_security (username_key, failed_attempts, lockout_level)
          VALUES (:username, 1, 0)
          ON DUPLICATE KEY UPDATE failed_attempts = failed_attempts + 1"
     )->execute(['username' => $key]);
 
-    $state = getAccountLoginState($pdo, $username);
+    $state    = getAccountLoginState($pdo, $username);
     $failures = (int) $state['failed_attempts'];
+
     if ($failures >= 3 && $failures % 3 === 0) {
-        $level = min(3, intdiv($failures, 3));
-        $seconds = [1 => 15, 2 => 30, 3 => 60][$level];
+        $level   = min(3, intdiv($failures, 3));
+        $seconds = [
+            1 => LOCKOUT_TIER_1_SECONDS,
+            2 => LOCKOUT_TIER_2_SECONDS,
+            3 => LOCKOUT_TIER_3_SECONDS,
+        ][$level];
+
         $pdo->prepare(
             "UPDATE account_login_security
              SET lockout_level = :level, lockout_until = DATE_ADD(NOW(), INTERVAL {$seconds} SECOND)
              WHERE username_key = :username"
         )->execute(['level' => $level, 'username' => $key]);
-        return $seconds;
+
+        $newTier = in_array($failures, [3, 6, 9], true);
+        return ['seconds' => $seconds, 'level' => $level, 'attempts' => $failures, 'new_tier' => $newTier];
     }
-    return 0;
+
+    return ['seconds' => 0, 'level' => (int) $state['lockout_level'], 'attempts' => $failures, 'new_tier' => false];
+}
+
+/** Compatibility wrapper returning lockout seconds. */
+function recordAccountLoginFailure(PDO $pdo, string $username): int
+{
+    $res = recordAccountFailureDetailed($pdo, $username);
+    return $res['seconds'];
 }
 
 function resetAccountLoginFailures(PDO $pdo, string $username): void
 {
     $pdo->prepare("DELETE FROM account_login_security WHERE username_key = :username")
-        ->execute(['username' => mb_strtolower(mb_substr($username, 0, 20))]);
+        ->execute(['username' => mb_strtolower(mb_substr($username, 0, USERNAME_MAX_LENGTH))]);
 }
 
-/** Compatibility helper: true when IP blocking or an active account lockout applies. */
 function isLoginThrottled(PDO $pdo, string $username): bool
 {
     return isIpBlocked($pdo) || accountLockoutRemaining($pdo, $username) > 0;
 }
 
-
-
 // ==========================================================================
 // Passwords and security answers
 // ==========================================================================
 
-/**
- * Check a new password. Returns a list of problems (empty list = fine).
- * bcrypt only reads the first 72 bytes, hence the byte limit.
- */
 function passwordErrors(string $password, string $confirm, string $username = ''): array
 {
     $errors = [];
     $length = mb_strlen($password);
 
-    if ($length < 8 || $length > 64 || strlen($password) > 72) {
-        $errors[] = 'Your password must be between 8 and 64 characters.';
+    if ($length < PASSWORD_MIN_LENGTH || $length > PASSWORD_MAX_LENGTH || strlen($password) > 72) {
+        $errors[] = 'Your password must be between ' . PASSWORD_MIN_LENGTH . ' and ' . PASSWORD_MAX_LENGTH . ' characters.';
     } elseif (!preg_match('/\p{L}/u', $password) || !preg_match('/\d/', $password)) {
         $errors[] = 'Your password must contain at least one letter and one number.';
     } elseif ($username !== '' && mb_strtolower($password) === mb_strtolower($username)) {
@@ -271,32 +421,53 @@ function normalizeAnswer(string $answer): string
     return mb_strtolower(trim((string) preg_replace('/\s+/u', ' ', $answer)));
 }
 
-
 // ==========================================================================
 // One-time codes sent by e-mail (table: email_otps)
 // ==========================================================================
 
-/**
- * Create a fresh code for an e-mail address.
- * Returns the plain code (to be e-mailed), or null if a code was already
- * created less than OTP_RESEND_SECONDS ago.
- * Only a hash of the code is stored in the database.
- *
- * @param string $purpose 'registration' or 'password_reset'
- */
-function createOtp(PDO $pdo, string $email, string $purpose): ?string
+/** Remaining seconds until a resend is allowed (0 if ready now). */
+function otpResendCooldownRemaining(PDO $pdo, string $email, string $purpose): int
 {
-    $recent = $pdo->prepare(
+    $stmt = $pdo->prepare(
+        "SELECT TIMESTAMPDIFF(SECOND, created_at, NOW()) AS elapsed
+         FROM email_otps
+         WHERE email = :email AND purpose = :purpose
+         ORDER BY otp_id DESC
+         LIMIT 1"
+    );
+    $stmt->execute(['email' => $email, 'purpose' => $purpose]);
+    $elapsed = $stmt->fetchColumn();
+
+    if ($elapsed === false) {
+        return 0;
+    }
+
+    $wait = OTP_RESEND_SECONDS - (int) $elapsed;
+    return $wait > 0 ? $wait : 0;
+}
+
+/**
+ * Create a fresh OTP and check cooldown & 15-minute resend limit.
+ * Returns ['ok' => bool, 'code' => ?string, 'reason' => string, 'wait' => int].
+ */
+function issueOtp(PDO $pdo, string $email, string $purpose): array
+{
+    $wait = otpResendCooldownRemaining($pdo, $email, $purpose);
+    if ($wait > 0) {
+        return ['ok' => false, 'code' => null, 'reason' => 'cooldown', 'wait' => $wait];
+    }
+
+    $windowMin = (int) OTP_RESEND_WINDOW_MIN;
+    $countStmt = $pdo->prepare(
         "SELECT COUNT(*)
          FROM email_otps
          WHERE email = :email
            AND purpose = :purpose
-           AND created_at > (NOW() - INTERVAL " . (int) OTP_RESEND_SECONDS . " SECOND)"
+           AND created_at > (NOW() - INTERVAL {$windowMin} MINUTE)"
     );
-    $recent->execute(['email' => $email, 'purpose' => $purpose]);
-
-    if ((int) $recent->fetchColumn() > 0) {
-        return null;
+    $countStmt->execute(['email' => $email, 'purpose' => $purpose]);
+    if ((int) $countStmt->fetchColumn() >= (1 + OTP_MAX_RESENDS_WINDOW)) {
+        return ['ok' => false, 'code' => null, 'reason' => 'limit', 'wait' => 0];
     }
 
     $code = str_pad((string) random_int(0, 10 ** OTP_LENGTH - 1), OTP_LENGTH, '0', STR_PAD_LEFT);
@@ -329,12 +500,19 @@ function createOtp(PDO $pdo, string $email, string $purpose): ?string
         throw $error;
     }
 
-    return $code;
+    return ['ok' => true, 'code' => $code, 'reason' => 'ok', 'wait' => 0];
+}
+
+/** Compatibility wrapper returning the code string or null. */
+function createOtp(PDO $pdo, string $email, string $purpose): ?string
+{
+    $res = issueOtp($pdo, $email, $purpose);
+    return $res['ok'] ? $res['code'] : null;
 }
 
 /**
  * Check a code the user typed.
- * Returns 'ok' (code is now used up), 'invalid', or 'locked' (too many tries).
+ * Returns 'ok', 'invalid', or 'locked' (3 wrong tries cancels the OTP).
  */
 function verifyOtp(PDO $pdo, string $email, string $purpose, string $code): string
 {
@@ -356,18 +534,29 @@ function verifyOtp(PDO $pdo, string $email, string $purpose, string $code): stri
     }
 
     if ((int) $row['attempt_count'] >= OTP_MAX_ATTEMPTS) {
+        $pdo->prepare("UPDATE email_otps SET used_at = NOW() WHERE otp_id = :otp_id")
+            ->execute(['otp_id' => $row['otp_id']]);
         return 'locked';
     }
 
     if (!password_verify($code, (string) $row['otp_hash'])) {
-        $pdo->prepare(
-            "UPDATE email_otps SET attempt_count = attempt_count + 1 WHERE otp_id = :otp_id"
-        )->execute(['otp_id' => $row['otp_id']]);
+        $newCount = (int) $row['attempt_count'] + 1;
+        if ($newCount >= OTP_MAX_ATTEMPTS) {
+            // Cancel OTP permanently after max wrong guesses.
+            $pdo->prepare(
+                "UPDATE email_otps SET attempt_count = :cnt, used_at = NOW() WHERE otp_id = :otp_id"
+            )->execute(['cnt' => $newCount, 'otp_id' => $row['otp_id']]);
+            return 'locked';
+        }
 
-        return ((int) $row['attempt_count'] + 1 >= OTP_MAX_ATTEMPTS) ? 'locked' : 'invalid';
+        $pdo->prepare(
+            "UPDATE email_otps SET attempt_count = :cnt WHERE otp_id = :otp_id"
+        )->execute(['cnt' => $newCount, 'otp_id' => $row['otp_id']]);
+
+        return 'invalid';
     }
 
-    // Mark it used. If someone else already used it, rowCount() is 0.
+    // Mark it used atomically (single-use).
     $use = $pdo->prepare(
         "UPDATE email_otps SET used_at = NOW() WHERE otp_id = :otp_id AND used_at IS NULL"
     );
@@ -376,27 +565,18 @@ function verifyOtp(PDO $pdo, string $email, string $purpose, string $code): stri
     return $use->rowCount() === 1 ? 'ok' : 'invalid';
 }
 
-/**
- * E-mail a code using PHPMailer and the smtp_* values in private/config.php.
- * Returns true when the mail was sent.
- *
- * LOCAL TESTING WITHOUT SMTP: add  'dev_log_otp' => true,  to private/config.php.
- * The code is then also written to logs/application.log and a failed send is
- * tolerated. Remove that line before real use.
- */
-function sendOtpEmail(string $to, string $code, string $purpose): bool
+// ==========================================================================
+// Email sending (PHPMailer) — OTPs & Security Alerts
+// ==========================================================================
+
+function sendSystemEmail(string $to, string $subject, string $body, string $devTag = 'MAIL'): bool
 {
     $config = require dirname(__DIR__, 2) . '/private/config.php';
     $devLog = !empty($config['dev_log_otp']);
 
-    $minutes = (int) OTP_LIFETIME_MINUTES;
-    $reason  = $purpose === 'registration'
-        ? 'finish creating your Online Diary account'
-        : 'reset your Online Diary password';
-
     if ($devLog) {
         error_log(
-            sprintf("[%s] DEV ONLY - %s code for %s: %s\n", date('Y-m-d H:i:s'), $purpose, $to, $code),
+            sprintf("[%s] DEV ONLY (%s) to %s | %s\n%s\n", date('Y-m-d H:i:s'), $devTag, $to, $subject, $body),
             3,
             dirname(__DIR__, 2) . '/logs/application.log'
         );
@@ -405,7 +585,6 @@ function sendOtpEmail(string $to, string $code, string $purpose): bool
     try {
         require_once dirname(__DIR__, 2) . '/vendor/autoload.php';
 
-        // trim() ignores stray spaces or tabs accidentally pasted into config.php.
         $port = (int) ($config['smtp_port'] ?? 587);
         $mail = new PHPMailer\PHPMailer\PHPMailer(true);
 
@@ -421,20 +600,94 @@ function sendOtpEmail(string $to, string $code, string $purpose): bool
         $mail->Timeout    = 15;
         $mail->CharSet    = 'UTF-8';
 
-        $mail->setFrom(trim((string) ($config['smtp_from'] ?? $config['smtp_username'])), 'Online Diary');
+        $mail->setFrom(trim((string) ($config['smtp_from'] ?? $config['smtp_username'])), 'Online Diary System');
         $mail->addAddress($to);
 
-        $mail->Subject = 'Your Online Diary verification code';
-        $mail->Body    = "Your verification code is: {$code}\n\n"
-            . "Use it to {$reason}. It expires in {$minutes} minutes.\n\n"
-            . "If you did not request this, you can safely ignore this e-mail.";
+        $mail->Subject = $subject;
+        $mail->Body    = $body;
 
         $mail->send();
-
         return true;
     } catch (Throwable $error) {
-        handleApplicationError($error, 'Could not send OTP e-mail');
-
+        handleApplicationError($error, 'Could not send e-mail (' . $devTag . ')');
         return $devLog;
     }
+}
+
+/**
+ * Send a 6-digit OTP email following Section 6.3 rules.
+ *
+ * @param string $purpose 'registration', 'login', or 'password_reset'
+ */
+function sendOtpEmail(string $to, string $code, string $purpose): bool
+{
+    $minutes   = (int) OTP_LIFETIME_MINUTES;
+    $expiresAt = date('Y-m-d h:i A', time() + ($minutes * 60)) . ' PHT';
+
+    $labels = [
+        'registration'   => ['Verify your account', 'finish creating your Online Diary System account'],
+        'login'          => ['Your log-in code', 'complete signing in to your Online Diary System account'],
+        'password_reset' => ['Password reset code', 'reset your Online Diary System password'],
+    ];
+
+    [$title, $reason] = $labels[$purpose] ?? $labels['login'];
+
+    $subject = "Online Diary System — {$title}";
+    $body    = "Online Diary System — {$title}\n\n"
+        . "Your 6-digit verification code is: {$code}\n"
+        . "Use it to {$reason}.\n"
+        . "This code expires in {$minutes} minutes (at {$expiresAt}).\n\n"
+        . "If you did not request this code, ignore this email and consider changing your password.";
+
+    return sendSystemEmail($to, $subject, $body, 'OTP-' . $purpose);
+}
+
+/**
+ * Send security alert emails for lockout tiers or password changes (Section 9).
+ */
+function sendSecurityAlertEmail(PDO $pdo, array $user, string $alertType, array $meta = []): bool
+{
+    $email = (string) ($user['email'] ?? '');
+    if ($email === '') {
+        return false;
+    }
+
+    $idNumber = isset($user['id_number']) ? (string) $user['id_number'] : null;
+    $username = (string) ($user['username'] ?? '');
+    $timePht  = date('Y-m-d h:i:s A') . ' PHT';
+    $ip       = clientIp();
+    $agent    = substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? 'Unknown'), 0, 250);
+    $resetUrl = appBaseUrl() . '/forgot_password.php';
+
+    if ($alertType === 'lockout') {
+        $attempts = (int) ($meta['attempts'] ?? 3);
+        $tier     = (int) ($meta['level'] ?? 1);
+        $subject  = 'Online Diary System — Failed sign-in attempts on your account';
+        $body     = "Online Diary System Security Alert\n\n"
+            . "Failed sign-in attempts on your account ({$username}).\n\n"
+            . "Failed attempts: {$attempts} (Lockout Tier {$tier})\n"
+            . "Time (PHT): {$timePht}\n"
+            . "IP Address: {$ip}\n"
+            . "Browser / Device: {$agent}\n\n"
+            . "If this was not you, reset your password now:\n{$resetUrl}\n";
+    } else {
+        $subject = 'Online Diary System — Your password was changed';
+        $body    = "Online Diary System Security Alert\n\n"
+            . "Your password was changed for account {$username}.\n\n"
+            . "Time (PHT): {$timePht}\n"
+            . "IP Address: {$ip}\n"
+            . "Browser / Device: {$agent}\n\n"
+            . "If this was not you, reset your password now:\n{$resetUrl}\n";
+    }
+
+    $sent = sendSystemEmail($email, $subject, $body, 'ALERT-' . $alertType);
+    logSecurityEvent(
+        $pdo,
+        $idNumber,
+        'ALERT_EMAIL_SENT',
+        $alertType . ($sent ? ' (sent)' : ' (send failed)'),
+        $username
+    );
+
+    return $sent;
 }

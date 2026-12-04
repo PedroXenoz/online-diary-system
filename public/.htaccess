@@ -1,0 +1,2 @@
+# Disable directory listing in public folder
+Options -Indexes

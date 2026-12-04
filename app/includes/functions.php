@@ -2,6 +2,9 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/settings.php';
+require_once __DIR__ . '/error_handler.php';
+
 /**
  * Safely display text in HTML.
  */
@@ -32,6 +35,14 @@ function currentUserId(): ?string
 }
 
 /**
+ * Get the current user's role from the session.
+ */
+function currentUserRole(): string
+{
+    return (string) ($_SESSION['user_role'] ?? 'user');
+}
+
+/**
  * Check whether a user is logged in.
  */
 function isLoggedIn(): bool
@@ -40,18 +51,27 @@ function isLoggedIn(): bool
 }
 
 /**
- * Require an authenticated user.
+ * Check whether the current logged-in user is an admin.
+ */
+function isAdmin(): bool
+{
+    return isLoggedIn() && currentUserRole() === 'admin';
+}
+
+/**
+ * Require an authenticated user and enforce idle timeout + no-cache headers.
  */
 function requireLogin(): void
 {
+    sendNoCacheHeaders();
+
     if (!isLoggedIn()) {
         redirect('login.php');
     }
 
-    // Enforce the required 15-minute idle timeout on every protected request.
     $now = time();
     $last = (int) ($_SESSION['last_activity'] ?? $now);
-    if ($now - $last >= 900) {
+    if ($now - $last >= IDLE_TIMEOUT_SECONDS) {
         $_SESSION = [];
         if (ini_get('session.use_cookies')) {
             $params = session_get_cookie_params();
@@ -62,4 +82,34 @@ function requireLogin(): void
     }
 
     $_SESSION['last_activity'] = $now;
+}
+
+/**
+ * Require an authenticated admin account (verified against database).
+ */
+function requireAdmin(PDO $pdo): void
+{
+    requireLogin();
+
+    $stmt = $pdo->prepare(
+        "SELECT role, account_status FROM users WHERE id_number = :id_number LIMIT 1"
+    );
+    $stmt->execute(['id_number' => currentUserId()]);
+    $row = $stmt->fetch();
+
+    if (!is_array($row) || $row['account_status'] !== 'active' || ($row['role'] ?? 'user') !== 'admin') {
+        if (function_exists('logSecurityEvent')) {
+            logSecurityEvent(
+                $pdo,
+                currentUserId(),
+                'ADMIN_ACCESS_DENIED',
+                'Non-admin attempted to access ' . ($_SERVER['REQUEST_URI'] ?? 'admin page'),
+                (string) ($_SESSION['username'] ?? '')
+            );
+        }
+        http_response_code(403);
+        exit('Access denied.');
+    }
+
+    $_SESSION['user_role'] = 'admin';
 }

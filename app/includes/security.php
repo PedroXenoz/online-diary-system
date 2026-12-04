@@ -2,6 +2,36 @@
 
 declare(strict_types=1);
 
+// Enforce Philippine Standard Time across logs, OTP expiry, and alert emails.
+date_default_timezone_set('Asia/Manila');
+
+/**
+ * Send required HTTP security headers on every response.
+ */
+function sendSecurityHeaders(): void
+{
+    if (headers_sent()) {
+        return;
+    }
+
+    header('X-Frame-Options: DENY');
+    header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: strict-origin-when-cross-origin');
+}
+
+/**
+ * Prevent browsers from caching authenticated pages (protects against Back button after logout).
+ */
+function sendNoCacheHeaders(): void
+{
+    if (headers_sent()) {
+        return;
+    }
+
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
+    header('Expires: 0');
+}
 
 /**
  * Safely displays text by escaping HTML characters.
@@ -15,12 +45,13 @@ function escape(string $value): string
     );
 }
 
-
 /**
  * Starts a secure PHP session.
  */
 function startSecureSession(): void
 {
+    sendSecurityHeaders();
+
     if (session_status() === PHP_SESSION_ACTIVE) {
         return;
     }
@@ -40,7 +71,6 @@ function startSecureSession(): void
     session_start();
 }
 
-
 /**
  * Generates or retrieves the CSRF token.
  */
@@ -52,7 +82,6 @@ function generateCsrfToken(): string
 
     return $_SESSION['csrf_token'];
 }
-
 
 /**
  * Validates a submitted CSRF token.

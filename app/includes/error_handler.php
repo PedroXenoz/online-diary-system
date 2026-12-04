@@ -2,8 +2,12 @@
 
 declare(strict_types=1);
 
+// Never expose PHP errors or stack traces to end users.
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
+
 /**
- * Handles PHP errors without exposing technical details.
+ * Handles PHP errors and exceptions without exposing technical details.
  */
 function handleApplicationError(
     Throwable $error,
@@ -30,3 +34,21 @@ function handleApplicationError(
         $logDirectory . '/application.log'
     );
 }
+
+set_error_handler(static function (int $severity, string $message, string $file, int $line): bool {
+    if (!(error_reporting() & $severity)) {
+        return false;
+    }
+    handleApplicationError(new ErrorException($message, 0, $severity, $file, $line), 'PHP Error');
+    return true;
+});
+
+set_exception_handler(static function (Throwable $error): void {
+    handleApplicationError($error, 'Uncaught Exception');
+    if (PHP_SAPI !== 'cli' && !headers_sent()) {
+        http_response_code(500);
+    }
+    if (PHP_SAPI !== 'cli') {
+        echo 'Something went wrong. Please try again later.';
+    }
+});

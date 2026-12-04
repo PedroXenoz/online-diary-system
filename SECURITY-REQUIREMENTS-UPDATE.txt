@@ -1,0 +1,18 @@
+ONLINE DIARY SECURITY UPDATE
+
+Implemented in this package:
+- CAPTCHA on Login and Registration (server-side, one-use, 5-minute challenge).
+- OTP expiry changed to 5 minutes for newly generated codes.
+- Account failed-login tiers: 3 failures = 15 seconds, 6 = 30 seconds, 9 = 60 seconds.
+- Forgot Password link becomes available in the login session after at least 2 failed password attempts.
+- IP block threshold: 10 failed login attempts from the same IP within 10 minutes, across usernames.
+- Idle session timeout: 15 minutes, enforced on protected pages.
+
+IMPORTANT DATABASE STEP:
+Import database/security_requirements_update.sql into the existing online_diary_db database before testing login. It creates account_login_security.
+
+NOTES:
+- Lockout failure counters persist until a successful login resets them.
+- IP blocking is based on login_attempts rows and is enforced for the 10-minute window.
+- The three selected security questions are stored as password hashes during registration. The password-recovery flow still needs an explicit security-question verification stage before OTP is treated as fully verified.
+- Actual SMTP delivery and live database behavior must be tested on the user's XAMPP installation.

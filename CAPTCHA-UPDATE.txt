@@ -1,0 +1,28 @@
+ONLINE DIARY SYSTEM - CAPTCHA UPDATE
+
+Added a scrambled-character CAPTCHA to:
+- public/login.php
+- public/register.php
+
+New files:
+- public/captcha.php: generates the scrambled CAPTCHA image as SVG.
+- app/includes/captcha.php: stores a hashed answer in the PHP session and verifies it once.
+
+Behavior:
+- Six random mixed-case letters/numbers are shown with rotation, interference lines, and noise.
+- Users can refresh the image.
+- CAPTCHA answers are case-insensitive.
+- The answer is stored server-side as a password hash, never placed in page HTML or JavaScript.
+- Each answer is consumed after a verification attempt and expires after five minutes.
+- CAPTCHA is required for login and registration.
+
+SETUP NOTE:
+The private/config.php file has been sanitized to remove credentials that were present in the uploaded archive. Set your own SMTP username and a newly generated Google App Password before testing email OTP. The database password is left blank for the common XAMPP root-with-no-password setup; change it if your MySQL root account has a password.
+
+TESTING:
+1. Place the online-diary-system folder under C:\xampp\htdocs\.
+2. Start Apache and MySQL.
+3. Open /online-diary-system/public/login.php and /online-diary-system/public/register.php.
+4. Confirm the CAPTCHA image loads, refreshes, accepts the correct characters, and rejects incorrect characters.
+
+This update does not yet implement the other pending security settings (tiered account lockout, 10-in-10-minute IP blocking, five-minute OTP expiry, or 15-minute idle timeout). Those remain separate work items.

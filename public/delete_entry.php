@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../app/includes/security.php';
 require_once __DIR__ . '/../app/includes/functions.php';
+require_once __DIR__ . '/../app/includes/auth.php';
 
 startSecureSession();
 
@@ -51,6 +52,7 @@ $errors = [];
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!validateCsrfToken(is_string($_POST['csrf_token'] ?? null) ? $_POST['csrf_token'] : null)) {
+        logSecurityEvent($pdo, $userId, 'CSRF_REJECTED', 'Delete entry CSRF mismatch', (string) ($_SESSION['username'] ?? ''));
         http_response_code(403);
         exit('Invalid request. Please go back and try again.');
     }

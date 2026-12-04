@@ -468,3 +468,146 @@ body.registration-page .auth-card { padding: 0; border: 0; background: transpare
     .register-heading, .wizard-panel, .wizard-controls .is-loading span { animation: none !important; }
     .wizard-step-nav, #wizard-progress-fill, .registration-wizard input, .registration-wizard select, .wizard-next, .wizard-submit { transition: none !important; }
 }
+
+
+/* Security & Admin Monitoring additions */
+.hp-field {
+    position: absolute;
+    left: -9999px;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.is-disabled {
+    pointer-events: none;
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.idle-warning-banner {
+    position: fixed;
+    bottom: 1rem;
+    right: 1rem;
+    z-index: 9999;
+    max-width: 360px;
+    padding: .9rem 1.1rem;
+    background: #fef3c7;
+    color: #92400e;
+    border: 1px solid #f59e0b;
+    border-radius: 10px;
+    box-shadow: 0 10px 25px rgba(0, 0, 0, .15);
+    font-size: .92rem;
+    font-weight: 600;
+}
+
+.readonly-badge {
+    display: inline-block;
+    padding: .4rem .75rem;
+    border-radius: 999px;
+    background: #fef3c7;
+    color: #92400e;
+    border: 1px solid #fcd34d;
+    font-size: .78rem;
+    font-weight: 600;
+}
+
+.admin-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: .9rem;
+    margin-bottom: 1.2rem;
+}
+
+.stat-card {
+    display: flex;
+    flex-direction: column;
+    gap: .35rem;
+}
+
+.stat-card .stat-label {
+    font-size: .78rem;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    color: #64748b;
+}
+
+.stat-card strong {
+    font-size: 1.65rem;
+    line-height: 1.1;
+}
+
+.admin-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 1rem;
+    margin-bottom: 1.2rem;
+}
+
+.table-wrap {
+    overflow-x: auto;
+}
+
+.admin-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: .88rem;
+}
+
+.admin-table th,
+.admin-table td {
+    text-align: left;
+    padding: .55rem .6rem;
+    border-bottom: 1px solid #e2e8f0;
+    vertical-align: top;
+}
+
+.admin-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .75rem;
+    align-items: end;
+    margin-bottom: 1rem;
+}
+
+.admin-filters .field {
+    margin: 0;
+    min-width: 130px;
+}
+
+.badge-danger,
+.event-pill,
+.flag-badge {
+    display: inline-block;
+    padding: .15rem .45rem;
+    border-radius: 6px;
+    font-size: .75rem;
+    font-weight: 700;
+}
+
+.badge-danger,
+.sev-high {
+    background: #fee2e2;
+    color: #991b1b;
+}
+
+.sev-med {
+    background: #fef3c7;
+    color: #92400e;
+}
+
+.sev-low,
+.event-pill {
+    background: #e2e8f0;
+    color: #1e293b;
+}
+
+.flag-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: .55rem;
+}

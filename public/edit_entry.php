@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../app/includes/security.php';
 require_once __DIR__ . '/../app/includes/functions.php';
+require_once __DIR__ . '/../app/includes/auth.php';
 
 startSecureSession();
 
@@ -40,6 +41,8 @@ if (!$entry) {
     exit('Diary entry not found.');
 }
 
+$entry['content'] = decryptSensitiveValue((string) $entry['content']);
+
 $categories = $pdo->query(
     "SELECT category_id, category_name
      FROM categories
@@ -58,6 +61,7 @@ $errors = [];
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // 1. Reject forged or expired forms.
     if (!validateCsrfToken(is_string($_POST['csrf_token'] ?? null) ? $_POST['csrf_token'] : null)) {
+        logSecurityEvent($pdo, $userId, 'CSRF_REJECTED', 'Edit entry CSRF mismatch', (string) ($_SESSION['username'] ?? ''));
         http_response_code(403);
         exit('Invalid request. Please go back and try again.');
     }
@@ -99,7 +103,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $stmt->execute([
                 'title'       => $title,
-                'content'     => $content,
+                'content'     => encryptSensitiveValue($content),
                 'category_id' => $categoryId,
                 'entry_id'    => $entryId,
                 'id_number'   => $userId,

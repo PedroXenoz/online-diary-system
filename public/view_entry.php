@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../app/includes/security.php';
 require_once __DIR__ . '/../app/includes/functions.php';
+require_once __DIR__ . '/../app/includes/auth.php';
 
 startSecureSession();
 
@@ -47,6 +48,8 @@ if (!$entry) {
     http_response_code(404);
     exit('Diary entry not found.');
 }
+
+$entry['content'] = decryptSensitiveValue((string) $entry['content']);
 ?>
 
 <?php

@@ -13,6 +13,9 @@ $nav_items = [
     'history'   => ['Diary history', 'history.php',   'M4 4h12a4 4 0 0 1 4 4v12H8a4 4 0 0 1-4-4zM8 8h8M8 12h8'],
     'privacy'   => ['Privacy notice','privacy.php',   'M12 3l8 3v6c0 4.5-3.2 8-8 9-4.8-1-8-4.5-8-9V6z'],
 ];
+if (function_exists('isAdmin') && isAdmin()) {
+    $nav_items['admin'] = ['Security monitor', 'admin_dashboard.php', 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'];
+}
 $sidebar_name = $user_name ?? 'My diary';
 ?>
 <aside class="sidebar" id="sidebar" aria-label="Main navigation">

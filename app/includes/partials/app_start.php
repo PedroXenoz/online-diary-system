@@ -11,6 +11,7 @@ $content_class = $content_class ?? '';
 require __DIR__ . '/head.php';
 ?>
 <body>
+<body data-idle-timeout="<?= defined('IDLE_TIMEOUT_SECONDS') ? (int) IDLE_TIMEOUT_SECONDS : 900 ?>" data-idle-warning="<?= defined('IDLE_WARNING_SECONDS') ? (int) IDLE_WARNING_SECONDS : 60 ?>">
 <div class="app">
 
     <?php require __DIR__ . '/sidebar.php'; ?>

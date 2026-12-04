@@ -8,6 +8,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../app/includes/security.php';
 require_once __DIR__ . '/../app/includes/functions.php';
+require_once __DIR__ . '/../app/includes/auth.php';
 
 startSecureSession();
 
@@ -85,7 +86,8 @@ $wordTotal  = 0;
 
 while (($row = $stmt->fetch()) !== false) {
     $entryTotal++;
-    $wordTotal += (int) preg_match_all('/\S+/u', (string) $row['content']);
+    $plainContent = decryptSensitiveValue((string) $row['content']);
+    $wordTotal += (int) preg_match_all('/\S+/u', $plainContent);
 }
 
 // ---- Days that have at least one entry (for the week strip and streak) ----
@@ -142,7 +144,8 @@ $stmt->execute(['id_number' => $userId]);
 $recent_entries = [];
 
 foreach ($stmt->fetchAll() as $row) {
-    $text = trim((string) preg_replace('/\s+/u', ' ', (string) $row['content']));
+    $plainContent = decryptSensitiveValue((string) $row['content']);
+    $text = trim((string) preg_replace('/\s+/u', ' ', $plainContent));
 
     $recent_entries[] = [
         'id'       => (int) $row['entry_id'],
@@ -173,7 +176,6 @@ for ($i = 6; $i >= 0; $i--) {
 $page_title  = 'Dashboard';
 $active_page = 'dashboard';
 ?>
-?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -182,7 +184,7 @@ $active_page = 'dashboard';
     <title><?= e($page_title) ?> | Online Diary</title>
     <link rel="stylesheet" href="assets/css/style.css">
 </head>
-<body>
+<body data-idle-timeout="<?= (int) IDLE_TIMEOUT_SECONDS ?>" data-idle-warning="<?= (int) IDLE_WARNING_SECONDS ?>">
 <div class="app">
 
     <?php require __DIR__ . '/../app/includes/partials/sidebar.php'; ?>

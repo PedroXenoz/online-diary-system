@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../app/includes/security.php';
 require_once __DIR__ . '/../app/includes/functions.php';
+require_once __DIR__ . '/../app/includes/auth.php';
 
 startSecureSession();
 
@@ -29,6 +30,7 @@ $old = ['title' => '', 'content' => '', 'category_id' => ''];
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // 1. Reject forged or expired forms.
     if (!validateCsrfToken(is_string($_POST['csrf_token'] ?? null) ? $_POST['csrf_token'] : null)) {
+        logSecurityEvent($pdo, currentUserId(), 'CSRF_REJECTED', 'New entry CSRF mismatch', (string) ($_SESSION['username'] ?? ''));
         http_response_code(403);
         exit('Invalid request. Please go back and try again.');
     }
@@ -68,7 +70,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'id_number'   => currentUserId(),
                 'category_id' => $categoryId,
                 'title'       => $old['title'],
-                'content'     => $old['content'],
+                'content'     => encryptSensitiveValue($old['content']),
             ]);
 
             redirect('view_entry.php?id=' . (int) $pdo->lastInsertId());

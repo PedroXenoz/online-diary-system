@@ -17,3 +17,7 @@ logs/
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Documentation uploaded separately to Google Classroom
+docs/
+*.docx
